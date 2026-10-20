@@ -87,14 +87,33 @@ sudo make install DEVKITPRO="/PATH/devkitpro" DEVKITPPC="/PATH/devkitpro/devkitP
 
 ```
 
-This will copy the `.a` files to `DEVKITPRO/portlibs/ppc/lib`, the Python headers to `portlibs/ppc/include/Python/` (including `pyconfig.h`), and the curl headers to `portlibs/ppc/include/curl/`.
+This will copy the `.a` files to `DEVKITPRO/portlibs/ppc/lib`, the Python headers to `portlibs/ppc/include/Python/` (including `pyconfig.h`), the curl headers to `portlibs/ppc/include/curl/`, and the bitmap text-renderer headers (`my_text_renderer.h`, `render_text.h`) to `portlibs/ppc/include/bitmap/`.
+
+When installing a **libogc2** build (`LIBOGC=2`), the five `.a` files whose code actually calls
+libogc functions are installed with a trailing `2` so they can coexist with a libogc1 build in the
+same portlibs:
+
+| libogc1 (`LIBOGC=1`) | libogc2 (`LIBOGC=2`) |
+|---|---|
+| `libbitmap.a`      | `libbitmap2.a`      |
+| `libcurl.a`        | `libcurl2.a`        |
+| `libfatpy.a`       | `libfatpy2.a`       |
+| `libpython3.15.a`  | `libpython3.152.a`  |
+| `libwiidl.a`       | `libwiidl2.a`       |
+
+`libwiidl` is version-specific because its cache ops differ between the two libogc headers
+(`PPCDCacheFlushAsync`/`PPCICacheInvalidate` on libogc1 vs. `DCFlushRange`/`ICInvalidateRange` on
+libogc2), so a libogc2-built `libwiidl.a` must not shadow the libogc1 loader. All other libs are
+libogc-independent and keep their names (they are byte-identical between the two builds). When you
+**link** your homebrew against a libogc2 build, use the `2`-suffixed names accordingly:
+`-lbitmap2 -lcurl2 -lfatpy2 -lpython3.152 -lwiidl2`.
 
 __Remove:__
 ```bash
 sudo make remove DEVKITPRO="/PATH/devkitpro"
 ```
 
-This will delete everything that `make install` placed in portlibs: the `Python/` and `curl/` include directories and all installed `.a` files. Other packages in portlibs are not affected. Run `make py` before `make remove` if you have run `make clean` in the meantime (so that `libs/` exists and the file list is accurate).
+This will delete everything that `make install` placed in portlibs: the `Python/`, `curl/` and `bitmap/` include directories and all installed `.a` files. Other packages in portlibs are not affected. Run `make py` before `make remove` if you have run `make clean` in the meantime (so that `libs/` exists and the file list is accurate).
 
 __Clean:__
 ```bash
@@ -102,6 +121,12 @@ make clean
 ```
 
 This will clean the build.
+
+> **Important when switching libogc versions:** the libogc version is baked into `build-wii/`
+> at configure time (`-DWII_LIBOGC=...` plus the libogc include/lib paths). If you built/installed
+> with `LIBOGC=2` and then want to build with `LIBOGC=1` again (or vice versa), run `make clean`
+> **first** — otherwise the stale `build-wii/` keeps the previous libogc version and your new build
+> links against the wrong libogc.
 
 
 
@@ -182,7 +207,7 @@ int main() {
     
     // run your file
     int rc = PyRun_SimpleString("import runpy\n" // runpy runs your file
-                                "runpy.run('sd:/test.py')"); // path=sd:/test.py
+                                "runpy.run_path('sd:/test.py')"); // path=sd:/test.py
     
     //################
     //FINALIZE AND RETURN

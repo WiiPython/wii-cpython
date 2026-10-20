@@ -214,7 +214,28 @@ def _write_atomic(path, data, mode=0o666):
         # perform an atomic rename.
         with _io.open(fd, 'wb') as file:
             file.write(data)
-        _os.replace(path_tmp, path)
+        try:
+            _os.replace(path_tmp, path)
+        except OSError:
+            # Wii/libfat: os.replace() (rename) over an EXISTING destination can
+            # fail, so a .pyc could be created once but never UPDATED -> the Wii
+            # recompiled every launch.  Remove the stale destination and retry;
+            # if rename still fails, fall back to a plain (non-atomic) write.
+            try:
+                _os.unlink(path)
+            except OSError:
+                pass
+            try:
+                _os.replace(path_tmp, path)
+            except OSError:
+                fd2 = _os.open(path, _os.O_CREAT | _os.O_TRUNC | _os.O_WRONLY,
+                               mode & 0o666)
+                with _io.open(fd2, 'wb') as file:
+                    file.write(data)
+                try:
+                    _os.unlink(path_tmp)
+                except OSError:
+                    pass
     except OSError:
         try:
             _os.unlink(path_tmp)
@@ -888,14 +909,17 @@ class SourceLoader(_LoaderBasics):
         _bootstrap._verbose_message('code object from {}', source_path)
         if (not sys.dont_write_bytecode and bytecode_path is not None and
                 source_mtime is not None):
-            if hash_based:
-                if source_hash is None:
-                    source_hash = _imp.source_hash(_imp.pyc_magic_number_token,
-                                                   source_bytes)
-                data = _code_to_hash_pyc(code_object, source_hash, check_source)
-            else:
-                data = _code_to_timestamp_pyc(code_object, source_mtime,
-                                              len(source_bytes))
+            # Wii: ALWAYS write CHECKED-HASH .pyc, never timestamp-based.  libfat
+            # source mtimes do not round-trip bit-exactly across boots (FAT stores
+            # 2s-granular local time; converting back via newlib/RTC/timezone
+            # yields a different int than was stored), so timestamp .pyc never
+            # revalidated and the Wii recompiled every single launch.  Hash-based
+            # .pyc are validated by the source *content* hash (stable regardless
+            # of mtime) and still invalidate correctly when the .py changes.
+            if source_hash is None:
+                source_hash = _imp.source_hash(_imp.pyc_magic_number_token,
+                                               source_bytes)
+            data = _code_to_hash_pyc(code_object, source_hash, True)
             try:
                 self._cache_bytecode(source_path, bytecode_path, data)
             except NotImplementedError:

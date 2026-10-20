@@ -1610,6 +1610,43 @@ static void wii_write_default_device(const char *confdev, const char *prefix,
     fprintf(f, "# Wii Python loader config\ndefault-device=%s\n", dev);
     fclose(f);
 }
+
+/* 1 if `key` exists (as `key=` or `key<space>`) in {confdev}:/{prefix}/config.ini. */
+static int wii_config_has_key(const char *confdev, const char *prefix,
+                              const char *key)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s:/%s/config.ini", confdev, prefix);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[160];
+    size_t klen = strlen(key);
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
+        if (strncmp(p, key, klen) == 0
+            && (p[klen] == '=' || p[klen] == ' ' || p[klen] == '\t')) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* Append `key=value` to config.ini (best effort). Caller ensures key is absent. */
+static void wii_append_config_key(const char *confdev, const char *prefix,
+                                  const char *key, const char *value)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s:/%s/config.ini", confdev, prefix);
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%s=%s\n", key, value);
+    fclose(f);
+}
 #endif
 
 #ifdef OS_REPORT_PYTHON_PRINT
@@ -1805,6 +1842,15 @@ Py_Init_Custom(const char** import_paths, size_t *count,
             /* no config.ini -> use available (prefer SD) and create it */
             wii_dev = avail_sd ? "sd" : "usb";
             wii_write_default_device(confdev, wii_prefix_rel, wii_dev);
+        }
+        /* Record the libogc version this .dol was built against (info only,
+         * readable from Python). Fill-if-missing: never overwrite an existing
+         * value, so an sd card shared between libogc1/libogc2 builds keeps the
+         * first-written entry. Value comes from the compile-time WII_LIBOGC. */
+        if (!wii_config_has_key(confdev, wii_prefix_rel, "libogc")) {
+            char lv[8];
+            snprintf(lv, sizeof(lv), "%d", WII_LIBOGC);
+            wii_append_config_key(confdev, wii_prefix_rel, "libogc", lv);
         }
     }
 #endif

@@ -67,6 +67,8 @@ CLAUDE.md
 docs/
 .claude/
 
+.vscode/
+
 build-wii/
 tmp/
 *.log

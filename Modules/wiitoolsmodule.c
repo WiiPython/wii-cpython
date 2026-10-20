@@ -709,6 +709,346 @@ static PyObject *wiitools_curl_post(PyObject *self, PyObject *args, PyObject *kw
     }
 }
 
+/* ---- Streaming download to a file on the SD/USB card ------------------- */
+
+/* Per-transfer context for curl_download: writes straight to a FILE* on the
+   card instead of buffering the whole body in RAM (the Wii heap is tiny). */
+typedef struct wiitools_curl_dl {
+    FILE *fp;                 /* destination file (card) */
+    curl_off_t written;       /* bytes written this session */
+    PyObject *progress;       /* borrowed Python callable, or NULL */
+    int cb_error;             /* set if the progress callback raised */
+    int aborted;              /* set if the progress callback returned False */
+} wiitools_curl_dl;
+
+/* CURLOPT_WRITEFUNCTION: write the received chunk directly to disk. */
+static size_t wiitools_curl_file_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    wiitools_curl_dl *dl = (wiitools_curl_dl *)userdata;
+    size_t n = size * nmemb;
+    size_t w;
+    if (dl == NULL || dl->fp == NULL)
+        return 0;
+    w = fwrite(ptr, 1, n, dl->fp);
+    dl->written += (curl_off_t)w;
+    /* Returning less than n tells libcurl the write failed -> aborts. */
+    return w;
+}
+
+/* CURLOPT_XFERINFOFUNCTION: forward progress to the Python callback.
+   The GIL is held throughout curl_easy_perform (we never release it), so it
+   is safe to call into Python directly from here. Returning non-zero aborts
+   the transfer (CURL_XFERFUNC_ABORT behaviour via a non-zero return). */
+static int wiitools_curl_xferinfo_cb(void *userdata,
+                                     curl_off_t dltotal, curl_off_t dlnow,
+                                     curl_off_t ultotal, curl_off_t ulnow)
+{
+    wiitools_curl_dl *dl = (wiitools_curl_dl *)userdata;
+    PyObject *res;
+    (void)ultotal;
+    (void)ulnow;
+    if (dl == NULL || dl->progress == NULL)
+        return 0;
+    if (dl->cb_error)
+        return 1; /* already failing: keep aborting */
+    res = PyObject_CallFunction(dl->progress, "LL",
+                                (long long)dlnow, (long long)dltotal);
+    if (res == NULL) {
+        dl->cb_error = 1; /* exception set; propagated after perform() */
+        return 1;
+    }
+    if (res == Py_False) {
+        dl->aborted = 1;
+        Py_DECREF(res);
+        return 1;
+    }
+    Py_DECREF(res);
+    return 0;
+}
+
+/* Build the dict returned by curl_download (no 'body' — it is on disk). */
+static PyObject *wiitools_curl_download_build_result(CURLcode cc, const char *error_buf,
+                                                     long status_code, const char *effective_url,
+                                                     const char *path, curl_off_t bytes_written,
+                                                     curl_off_t resumed_from, int aborted)
+{
+    PyObject *res;
+    PyObject *v;
+    const char *err_text;
+    res = PyDict_New();
+    if (res == NULL)
+        return NULL;
+
+    v = PyBool_FromLong(cc == CURLE_OK && !aborted);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "ok", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyLong_FromLong(status_code);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "status", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyUnicode_FromString(path != NULL ? path : "");
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "path", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyLong_FromLongLong((long long)bytes_written);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "bytes_written", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyLong_FromLongLong((long long)resumed_from);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "resumed_from", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyBool_FromLong(aborted);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "aborted", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    err_text = "";
+    if (aborted)
+        err_text = "download aborted by progress callback";
+    else if (cc != CURLE_OK) {
+        if (error_buf != NULL && error_buf[0] != '\0')
+            err_text = error_buf;
+        else
+            err_text = curl_easy_strerror(cc);
+    }
+    v = PyUnicode_FromString(err_text);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "error", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyUnicode_FromString(effective_url != NULL ? effective_url : "");
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "url", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    v = PyLong_FromLong((long)cc);
+    if (v == NULL) goto fail;
+    if (PyDict_SetItemString(res, "curl_code", v) != 0) { Py_DECREF(v); goto fail; }
+    Py_DECREF(v);
+
+    return res;
+fail:
+    Py_DECREF(res);
+    return NULL;
+}
+
+static PyObject *wiitools_curl_download(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    const char *url;
+    const char *dest_path;
+    const char *method = "GET";
+    PyObject *data_obj = Py_None;
+    PyObject *headers_obj = Py_None;
+    int timeout_ms = 30000;
+    int verify_peer = 0;
+    int verify_host = 0;
+    int follow_redirects = 1;
+    const char *user_agent = NULL;
+    const char *ca_file = NULL;
+    int resume = 0;
+    PyObject *progress = Py_None;
+    int verbose = 0;
+
+    const char *data = NULL;
+    Py_ssize_t data_len = 0;
+    PyObject *data_tmp = NULL;
+
+    CURL *easy = NULL;
+    struct curl_slist *headers = NULL;
+    wiitools_curl_dl dl;
+    wiitools_curl_buf resp_headers;
+    wiitools_curl_buf debug_buf;
+    CURLcode cc = CURLE_OK;
+    long status_code = 0;
+    char error_buf[CURL_ERROR_SIZE];
+    char *effective_url = NULL;
+    PyObject *ret = NULL;
+    curl_off_t resume_from = 0;
+    int is_post = 0;
+    int is_head = 0;
+
+    static char *kwlist[] = {
+        "url", "dest_path", "method", "data", "headers", "timeout_ms",
+        "verify_peer", "verify_host", "follow_redirects",
+        "user_agent", "ca_file", "resume", "progress", "verbose", NULL
+    };
+    (void)self;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "ss|sOOiiiizzpOi:curl_download", kwlist,
+                                     &url, &dest_path, &method, &data_obj, &headers_obj,
+                                     &timeout_ms, &verify_peer, &verify_host, &follow_redirects,
+                                     &user_agent, &ca_file, &resume, &progress, &verbose))
+        return NULL;
+
+    if (progress == Py_None) {
+        progress = NULL;
+    } else if (!PyCallable_Check(progress)) {
+        PyErr_SetString(PyExc_TypeError, "progress must be callable or None");
+        return NULL;
+    }
+
+    if (data_obj != Py_None) {
+        if (wiitools_get_bytes(data_obj, &data, &data_len, &data_tmp) != 0)
+            return NULL;
+    }
+
+    if (wiitools_curl_ensure_runtime() != 0) {
+        Py_XDECREF(data_tmp);
+        return NULL;
+    }
+
+    memset(&dl, 0, sizeof(dl));
+    memset(&resp_headers, 0, sizeof(resp_headers));
+    memset(&debug_buf, 0, sizeof(debug_buf));
+    memset(error_buf, 0, sizeof(error_buf));
+
+    if (resume) {
+        /* Resume: append to the existing file and ask the server for the
+           remaining bytes via an HTTP Range request (CURLOPT_RESUME_FROM). */
+        FILE *probe = fopen(dest_path, "rb");
+        if (probe != NULL) {
+            if (fseek(probe, 0, SEEK_END) == 0) {
+                long pos = ftell(probe);
+                if (pos > 0)
+                    resume_from = (curl_off_t)pos;
+            }
+            fclose(probe);
+        }
+        dl.fp = fopen(dest_path, "ab");
+    } else {
+        dl.fp = fopen(dest_path, "wb");
+    }
+    if (dl.fp == NULL) {
+        PyErr_Format(PyExc_OSError, "cannot open '%s' for writing", dest_path);
+        Py_XDECREF(data_tmp);
+        return NULL;
+    }
+    dl.progress = progress;
+
+    easy = curl_easy_init();
+    if (easy == NULL) {
+        fclose(dl.fp);
+        PyErr_SetString(PyExc_RuntimeError, "curl_easy_init failed");
+        Py_XDECREF(data_tmp);
+        return NULL;
+    }
+
+    headers = wiitools_curl_parse_headers(headers_obj);
+    if (headers_obj != NULL && headers_obj != Py_None && headers == NULL)
+        goto done;
+
+    if (method != NULL) {
+        if (strcmp(method, "POST") == 0 || strcmp(method, "post") == 0)
+            is_post = 1;
+        else if (strcmp(method, "HEAD") == 0 || strcmp(method, "head") == 0)
+            is_head = 1;
+    }
+
+    curl_easy_setopt(easy, CURLOPT_URL, url);
+    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, wiitools_curl_file_write_cb);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, &dl);
+    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, wiitools_curl_write_cb);
+    curl_easy_setopt(easy, CURLOPT_HEADERDATA, &resp_headers);
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, error_buf);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, verify_peer ? 1L : 0L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, verify_host ? 2L : 0L);
+    if (user_agent != NULL && user_agent[0] != '\0')
+        curl_easy_setopt(easy, CURLOPT_USERAGENT, user_agent);
+    if (ca_file != NULL && ca_file[0] != '\0')
+        curl_easy_setopt(easy, CURLOPT_CAINFO, ca_file);
+    if (headers != NULL)
+        curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
+
+    if (resume_from > 0)
+        curl_easy_setopt(easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
+
+    if (progress != NULL) {
+        curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, wiitools_curl_xferinfo_cb);
+        curl_easy_setopt(easy, CURLOPT_XFERINFODATA, &dl);
+    } else {
+        curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 1L);
+    }
+
+    if (verbose) {
+        curl_easy_setopt(easy, CURLOPT_VERBOSE, 1L);
+        curl_easy_setopt(easy, CURLOPT_DEBUGFUNCTION, wiitools_curl_debug_cb);
+        curl_easy_setopt(easy, CURLOPT_DEBUGDATA, &debug_buf);
+    }
+
+    if (timeout_ms > 0) {
+        /* Same reasoning as wiitools_curl_perform: CURLOPT_TIMEOUT_MS is
+           unreliable on Wii, use CONNECTTIMEOUT only. */
+        curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, (long)((timeout_ms + 999) / 1000));
+    }
+
+    if (is_head) {
+        curl_easy_setopt(easy, CURLOPT_NOBODY, 1L);
+    } else if (is_post) {
+        curl_easy_setopt(easy, CURLOPT_POST, 1L);
+        if (data != NULL) {
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDS, data);
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)data_len);
+        }
+    } else if (method != NULL &&
+               !(strcmp(method, "GET") == 0 || strcmp(method, "get") == 0)) {
+        curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method);
+        if (data != NULL) {
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDS, data);
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)data_len);
+        }
+    }
+
+    cc = curl_easy_perform(easy);
+    curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status_code);
+    curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &effective_url);
+
+    /* Flush + close before returning so the SD card is actually synced. */
+    if (dl.fp != NULL) {
+        fflush(dl.fp);
+        fclose(dl.fp);
+        dl.fp = NULL;
+    }
+
+    /* If the progress callback raised, propagate its exception. */
+    if (dl.cb_error)
+        goto done;
+
+    ret = wiitools_curl_download_build_result(cc, error_buf, status_code,
+                                              effective_url, dest_path,
+                                              dl.written, resume_from, dl.aborted);
+    if (ret != NULL && debug_buf.data != NULL) {
+        PyObject *vdbg = PyBytes_FromStringAndSize(debug_buf.data, (Py_ssize_t)debug_buf.len);
+        if (vdbg != NULL) {
+            PyDict_SetItemString(ret, "verbose", vdbg);
+            Py_DECREF(vdbg);
+        }
+    }
+
+done:
+    if (dl.fp != NULL) {
+        fclose(dl.fp);
+        dl.fp = NULL;
+    }
+    wiitools_curl_buf_free(&resp_headers);
+    wiitools_curl_buf_free(&debug_buf);
+    if (headers != NULL)
+        curl_slist_free_all(headers);
+    if (easy != NULL)
+        curl_easy_cleanup(easy);
+    Py_XDECREF(data_tmp);
+    return ret;
+}
+
 static char *wiitools_strdup(const char *s)
 {
     size_t n;
@@ -4164,6 +4504,18 @@ static PyObject* update(PyObject *self, PyObject *args)
     return py_none();
 }
 
+static PyObject* input_update(PyObject *self, PyObject *args)
+{
+    (void)self;
+    if (!PyArg_ParseTuple(args, ":input_update"))
+        return NULL;
+    /* Everything update() does except the render flush: scan the input state
+     * only (Wiimote + GameCube pads), without touching the framebuffer. */
+    WPAD_ScanPads();
+    PAD_ScanPads();
+    return py_none();
+}
+
 static PyObject* IsNetReady(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -5352,11 +5704,17 @@ static PyMethodDef wiitools_methods[] = {
      "curl_get(url, headers=None, timeout_ms=30000, verify_peer=0, verify_host=0, follow_redirects=1, user_agent=None, ca_file=None) -> dict"},
     {"curl_post", (PyCFunction)wiitools_curl_post, METH_VARARGS | METH_KEYWORDS,
      "curl_post(url, data, headers=None, timeout_ms=30000, verify_peer=0, verify_host=0, follow_redirects=1, user_agent=None, ca_file=None) -> dict"},
+    {"curl_download", (PyCFunction)wiitools_curl_download, METH_VARARGS | METH_KEYWORDS,
+     "curl_download(url, dest_path, method='GET', data=None, headers=None, timeout_ms=30000, verify_peer=0, verify_host=0, follow_redirects=1, user_agent=None, ca_file=None, resume=False, progress=None, verbose=0) -> dict\n"
+     "Stream a response body straight to a file on the SD/USB card (no RAM buffering).\n"
+     "progress(downloaded, total) is called during the transfer; return False to abort.\n"
+     "resume=True appends to an existing file and resumes via an HTTP Range request."},
     {"WPAD_ScanPads", wpad_scan_pads, METH_VARARGS, "WPAD_ScanPads()  Read all Wiimote button states for this frame"},
     {"set_screen_size", py_set_screen_size, METH_VARARGS,
      "set_screen_size(w, h)  Set logical resolution with letterboxing; set_screen_size(0,0) resets to physical"},
     {"render_update", render_update, METH_VARARGS, "render_update()  Flush the framebuffer and wait for VSync, without scanning pads"},
-    {"update", update, METH_VARARGS, "WPAD_ScanPads + render_update combined; call once per frame"},
+    {"update", update, METH_VARARGS, "WPAD_ScanPads + PAD_ScanPads + render_update combined; call once per frame"},
+    {"input_update", input_update, METH_VARARGS, "input_update()  Scan input state (WPAD_ScanPads + PAD_ScanPads) without rendering"},
 	{"IsNetReady", IsNetReady, METH_VARARGS, "is net ready?"},
     {"get_local_ip", get_local_ip, METH_VARARGS, "get_local_ip() -> primary local IPv4 address string or empty string"},
     {"init", init, METH_VARARGS, "init() -> initialize all (terminal_init() and other ...)"},

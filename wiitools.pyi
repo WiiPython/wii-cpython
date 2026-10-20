@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import Callable, TypedDict
 
 __version__ = "0.2"
 
@@ -219,7 +219,13 @@ def render_update() -> None:
     ...
 
 def update() -> None:
-    """Call WPAD_ScanPads() then render_update() — the standard one-call-per-frame shortcut."""
+    """Call WPAD_ScanPads() + PAD_ScanPads() then render_update() — the standard one-call-per-frame shortcut."""
+    ...
+
+def input_update() -> None:
+    """Scan the input state (WPAD_ScanPads() + PAD_ScanPads()) WITHOUT rendering — everything
+    update() does except the framebuffer flush. Counterpart to render_update() (render only).
+    Use when you want to refresh button/stick state without advancing a frame."""
     ...
 
 # --------------- PNG image management ---------------
@@ -778,6 +784,42 @@ def curl_post(url: str, data: bytes | str,
               user_agent: str | None = None,
               ca_file: str | None = None) -> dict:
     """Perform an HTTP POST request with *data* as the body. Returns the same dict as curl_request."""
+    ...
+
+def curl_download(url: str, dest_path: str, method: str = "GET",
+                  data: bytes | str | None = None,
+                  headers: list[str] | tuple[str, ...] | None = None,
+                  timeout_ms: int = 30000, verify_peer: int = 0,
+                  verify_host: int = 0, follow_redirects: int = 1,
+                  user_agent: str | None = None,
+                  ca_file: str | None = None,
+                  resume: bool = False,
+                  progress: Callable[[int, int], object] | None = None,
+                  verbose: int = 0) -> dict:
+    """Stream an HTTP response body straight to *dest_path* on the SD/USB card.
+
+    Unlike curl_get/curl_post this never buffers the whole body in RAM, so it
+    can download files far larger than the Wii heap. The chunks are written to
+    disk as they arrive and flushed/synced when the transfer finishes.
+
+    Parameters mirror curl_request (method/data/headers/TLS options) plus:
+      * resume:   when True, append to an existing *dest_path* and ask the
+                  server to continue from its current size via an HTTP Range
+                  request (CURLOPT_RESUME_FROM). When False the file is
+                  truncated and written from scratch.
+      * progress: optional callable invoked as progress(downloaded, total)
+                  during the transfer — e.g. to draw a progress bar and poll
+                  input via wiitools.update(). 'downloaded'/'total' are byte
+                  counts for the current transfer ('total' may be 0 if the
+                  server sends no Content-Length). Return False from the
+                  callback to abort the download.
+
+    Returns a dict with keys: ok (bool), status (int), path (str),
+    bytes_written (int, bytes written this session), resumed_from (int, byte
+    offset the transfer started at), aborted (bool, True if the progress
+    callback aborted), error (str), url (str), curl_code (int).
+    When verbose is set, a 'verbose' key with the libcurl debug log is added.
+    """
     ...
 
 # =============================================================================

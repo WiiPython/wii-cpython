@@ -54,6 +54,17 @@ endif
 export LIBOGC
 export LIBOGC_INC
 export LIBOGC_LIB
+# .a files whose compiled code actually calls libogc functions (verified via
+# undefined libogc symbols: VIDEO_/LWP_/SYS_, net_*, GX_/fatInitDefault, ...).
+# These differ between libogc and libogc2, so for LIBOGC=2 they are installed
+# with a trailing "2" (e.g. libcurl.a -> libcurl2.a) to coexist in portlibs.
+# NOTE: libwiidl belongs here too -- its cache ops are version-specific:
+#   libogc1 headers -> PPCDCacheFlushAsync / PPCICacheInvalidate
+#   libogc2 headers -> DCFlushRange / ICInvalidateRange
+# so a libogc2-built libwiidl.a must NOT shadow the libogc1 loader.
+# Generic libs (libz, liblzma, libffi, libmbed*, libexpat, libuuid, libgdbm,
+# ...) carry no libogc dependency and keep their names.
+OGC_DEP_LIBS := libbitmap libcurl libfatpy libpython$(VERSION) libwiidl
 # Export TMPDIR so gcc/as write intermediate .s files to the project-local ./tmp
 # (on the big root partition) instead of the default /tmp (a 1 GB tmpfs that
 # overflows during -j parallel builds of large files like sqlite3.c/_ctypes ->
@@ -534,11 +545,25 @@ install: py
 	@mkdir -p $(DEVKITPRO)/portlibs/ppc/lib
 	@mkdir -p $(DEVKITPRO)/portlibs/ppc/include/Python
 	@mkdir -p $(DEVKITPRO)/portlibs/ppc/include/curl
+	@mkdir -p $(DEVKITPRO)/portlibs/ppc/include/bitmap
 
+ifeq ($(LIBOGC),2)
+	@# libogc2 build: libogc-dependent .a files get a trailing "2" so they can
+	@# coexist with the libogc1 build in portlibs. Generic libs keep their name.
+	@for f in libs/*.a; do \
+		base=$$(basename "$$f" .a); \
+		case " $(OGC_DEP_LIBS) " in \
+			*" $$base "*) cp "$$f" "$(DEVKITPRO)/portlibs/ppc/lib/$${base}2.a" ;; \
+			*)            cp "$$f" "$(DEVKITPRO)/portlibs/ppc/lib/$$base.a" ;; \
+		esac; \
+	done
+else
 	@cp -r libs/* $(DEVKITPRO)/portlibs/ppc/lib
+endif
 	@cp -r Include/* $(DEVKITPRO)/portlibs/ppc/include/Python
 	@cp "$(BUILD_DIR)/pyconfig.h" $(DEVKITPRO)/portlibs/ppc/include/Python/pyconfig.h
 	@cp curl/include/curl/*.h $(DEVKITPRO)/portlibs/ppc/include/curl/
+	@cp bitmap/include/*.h $(DEVKITPRO)/portlibs/ppc/include/bitmap/
 
 	@chmod a+w libs/
 
@@ -553,9 +578,14 @@ remove:
 	fi
 	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/Python
 	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/curl
+	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/bitmap
 	@if [ -d "$(LIB_DIR)" ]; then \
 		for f in "$(LIB_DIR)"/*.a; do \
-			rm -f "$(DEVKITPRO)/portlibs/ppc/lib/$$(basename $$f)"; \
+			base=$$(basename "$$f" .a); \
+			rm -f "$(DEVKITPRO)/portlibs/ppc/lib/$$base.a"; \
+			case " $(OGC_DEP_LIBS) " in \
+				*" $$base "*) rm -f "$(DEVKITPRO)/portlibs/ppc/lib/$${base}2.a" ;; \
+			esac; \
 		done; \
 	else \
 		echo "Warning: $(LIB_DIR)/ not found, run 'make py' first to remove .a files accurately"; \
