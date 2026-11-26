@@ -4,15 +4,18 @@ LIBNAME := bitmap
 # Verzeichnisse
 SRCDIR := source
 INCDIR := include
-LIBDIR := lib
-OBJDIR := build
+# OGC_SUF=2 (vom Haupt-Makefile) -> getrennte Ausgabe fuer libogc2: lib2/ build2/
+OGC_SUF ?=
+LIBDIR := lib$(OGC_SUF)
+OBJDIR := build$(OGC_SUF)
 
 # Tools
 CC := $(DEVKITPPC)/bin/powerpc-eabi-gcc
 AR := $(DEVKITPPC)/bin/powerpc-eabi-ar
 
 # Compiler-Flags
-INCLUDE += -I$(DEVKITPRO)/libogc/include
+LIBOGC_INC ?= $(DEVKITPRO)/libogc/include
+INCLUDE += -I$(LIBOGC_INC)
 
 CFLAGS += -g -Os -Wall -c -I$(INCDIR) -D__wii__ -DGEKKO
 CFLAGS += $(INCLUDE)
@@ -40,5 +43,5 @@ all: $(LIBDIR)/lib$(LIBNAME).a
 
 # Aufräumen
 clean:
-	rm -rf $(OBJDIR) $(LIBDIR)/lib$(LIBNAME).a
+	rm -rf $(OBJDIR) $(LIBDIR)
 

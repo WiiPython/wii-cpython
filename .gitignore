@@ -58,10 +58,18 @@ InternalDocs/
 # Local build output and logs
 build-host/libpython3.15.a
 #build-host/
-build-host2
+build-host2/
 build-host3/
 build-host/
 fat/
+
+
+build-wii2/
+bitmap/build2/
+bitmap/lib2/
+dlfcn/build2/
+libs2/
+
 
 CLAUDE.md
 docs/

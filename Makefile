@@ -5,8 +5,14 @@ VERSION=		3.15
 srcdir=			.
 DEVKITPRO ?= $(DEVKITPRO)
 DEVKITPPC ?= $(DEVKITPRO)/devkitPPC
-BUILD_DIR ?= build-wii
-LIB_DIR ?= libs
+# libogc (LIBOGC=1, Standard) und libogc2 (LIBOGC=2) koennen parallel gebaut
+# werden: jede Variante bekommt eigene Build-/Lib-Ordner (build-wii / build-wii2,
+# libs / libs2, bitmap/lib / bitmap/lib2, dlfcn/ / dlfcn/build2).
+#   make py LIBOGC=1 ; make py LIBOGC=2
+LIBOGC ?= 1
+OGC_SUF := $(if $(filter 2,$(LIBOGC)),2,)
+BUILD_DIR ?= build-wii$(OGC_SUF)
+LIB_DIR ?= libs$(OGC_SUF)
 BUILD_HOST_DIR ?= build-host
 BUILD_DIR_ABS := $(abspath $(BUILD_DIR))
 LIB_DIR_ABS := $(abspath $(LIB_DIR))
@@ -129,10 +135,11 @@ FROZEN_HEADERS := $(shell sed -n 's/^#include "frozen_modules\/\(.*\)"/Python\/f
 all: wiitest
 
 bitmap:
-	$(MAKE) -j$(CPU_CORES) -C $(MAKEFILE_DIR)bitmap
+	$(MAKE) -j$(CPU_CORES) -C $(MAKEFILE_DIR)bitmap OGC_SUF=$(OGC_SUF)
 
 bitmap-clean:
-	@$(MAKE) -C $(MAKEFILE_DIR)bitmap clean
+	@$(MAKE) -C $(MAKEFILE_DIR)bitmap clean OGC_SUF=
+	@$(MAKE) -C $(MAKEFILE_DIR)bitmap clean OGC_SUF=2
 
 GDBM_DIR     := $(MAKEFILE_DIR)gdbm
 GDBM_SRC     := $(GDBM_DIR)/src
@@ -237,17 +244,36 @@ uuid-clean:
 # Der Ordner glibc/ enthaelt nur den Upstream-Quellbaum als Referenz
 # (PPC-Relocation-Mathematik) und wird NICHT als Ganzes gebaut.
 GLIBC_DIR := $(MAKEFILE_DIR)dlfcn
-GLIBC_LIB := $(GLIBC_DIR)/libwiidl.a
-GLIBC_OBJ := $(GLIBC_DIR)/wii_dlfcn.o
+# libogc1: dlfcn/libwiidl.a (wie bisher); libogc2: dlfcn/build2/libwiidl.a
+GLIBC_OUT := $(GLIBC_DIR)$(if $(OGC_SUF),/build$(OGC_SUF),)
+GLIBC_LIB := $(GLIBC_OUT)/libwiidl.a
+GLIBC_OBJ := $(GLIBC_OUT)/wii_dlfcn.o
 
 glibc: $(GLIBC_LIB)
 
 $(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h
+	@mkdir -p "$(GLIBC_OUT)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_dlfcn.c" -o "$(GLIBC_OBJ)"
 	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)"
 
 glibc-clean:
 	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_LIB)"
+
+# .a-Dateien der jeweils ANDEREN libogc-Variante duerfen nicht nach $(LIB_DIR)
+# kopiert werden (gleiche Dateinamen!) -> beim Einsammeln ausschliessen.
+ifeq ($(LIBOGC),2)
+OGC_OTHER_PRUNE := \
+    -path "$(MAKEFILE_DIR)build-wii" -prune -o \
+    -path "$(MAKEFILE_DIR)libs" -prune -o \
+    -path "$(MAKEFILE_DIR)bitmap/lib" -prune -o \
+    -path "$(MAKEFILE_DIR)dlfcn/libwiidl.a" -prune -o
+else
+OGC_OTHER_PRUNE := \
+    -path "$(MAKEFILE_DIR)build-wii2" -prune -o \
+    -path "$(MAKEFILE_DIR)libs2" -prune -o \
+    -path "$(MAKEFILE_DIR)bitmap/lib2" -prune -o \
+    -path "$(MAKEFILE_DIR)dlfcn/build2" -prune -o
+endif
 
 cp-libs: python curl bitmap gdbm xz uuid glibc
 	@rm -rf "$(LIB_DIR)"
@@ -258,6 +284,7 @@ cp-libs: python curl bitmap gdbm xz uuid glibc
     -path "$(BUILD_HOST_DIR_ABS)" -prune -o \
     -path "$(LIB_DIR_ABS)" -prune -o \
     -path "$(MAKEFILE_DIR)glibc" -prune -o \
+    $(OGC_OTHER_PRUNE) \
     -name "*.a" -exec cp {} "$(LIB_DIR_ABS)" \;
 	@# Ensure we use the Wii build of libpython (avoid host overwrite).
 	@cp "$(BUILD_DIR_ABS)/libpython$(VERSION).a" "$(LIB_DIR_ABS)/"
@@ -550,7 +577,7 @@ install: py
 ifeq ($(LIBOGC),2)
 	@# libogc2 build: libogc-dependent .a files get a trailing "2" so they can
 	@# coexist with the libogc1 build in portlibs. Generic libs keep their name.
-	@for f in libs/*.a; do \
+	@for f in $(LIB_DIR)/*.a; do \
 		base=$$(basename "$$f" .a); \
 		case " $(OGC_DEP_LIBS) " in \
 			*" $$base "*) cp "$$f" "$(DEVKITPRO)/portlibs/ppc/lib/$${base}2.a" ;; \
@@ -558,14 +585,14 @@ ifeq ($(LIBOGC),2)
 		esac; \
 	done
 else
-	@cp -r libs/* $(DEVKITPRO)/portlibs/ppc/lib
+	@cp -r $(LIB_DIR)/* $(DEVKITPRO)/portlibs/ppc/lib
 endif
 	@cp -r Include/* $(DEVKITPRO)/portlibs/ppc/include/Python
 	@cp "$(BUILD_DIR)/pyconfig.h" $(DEVKITPRO)/portlibs/ppc/include/Python/pyconfig.h
 	@cp curl/include/curl/*.h $(DEVKITPRO)/portlibs/ppc/include/curl/
 	@cp bitmap/include/*.h $(DEVKITPRO)/portlibs/ppc/include/bitmap/
 
-	@chmod a+w libs/
+	@chmod a+w $(LIB_DIR)/
 
 	@echo "Installation complete."
 
@@ -667,7 +694,7 @@ SO_CC       := $(CC)
 # relocations point to plain data GOT slots the loader fills correctly.
 SO_CFLAGS   := -Os -fPIC -fno-plt -msecure-plt -Wall -DWII_BUILD -D__WII__ -D__wii__ \
                -MMD -MP \
-               -I$(MAKEFILE_DIR)build-wii \
+               -I$(BUILD_DIR_ABS) \
                -I$(MAKEFILE_DIR)Include \
                -I$(MAKEFILE_DIR)Include/internal \
                -I$(MAKEFILE_DIR)Modules \
@@ -925,7 +952,7 @@ so-modules-clean:
 
 clean: wiitest-clean bitmap-clean glibc-clean pip-sd-clean libffi-clean
 	@-rm -rf "$(BUILD_DIR)"
-	@-rm -rf $(MAKEFILE_DIR)bitmap/build
+	@-rm -rf $(MAKEFILE_DIR)bitmap/build$(OGC_SUF)
 	@-rm -rf $(LIB_DIR)
 	@echo "cleaning ..."
 

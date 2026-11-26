@@ -1361,8 +1361,14 @@ static uint32_t gfx_depth_test_last = GX_TRUE;
 static uint32_t gfx_depth_func_last = GX_LEQUAL;
 
 static int gfx_screen_width = 802;
-static const int gfx_width  = 802;
 static const int gfx_height = 480;
+
+/* Logische Breite wie CavEX (gfx_width()): 802 bei 16:9, 640 bei 4:3.
+   fbWidth ist auf der Wii IMMER 640; nur viWidth aendert sich. */
+static void wt_detect_screen_width(void) {
+    CONF_Init();   /* idempotent */
+    gfx_screen_width = (CONF_GetAspectRatio() == CONF_ASPECT_16_9) ? 802 : 640;
+}
 
 static float gfx_texcoord_div = 256.0f;
 
@@ -1376,8 +1382,8 @@ static float g_vp_h = 0.0f;
 
 static void get_logical_size(float *w, float *h) {
     if (g_logical_w > 0.0f) { *w = g_logical_w; *h = g_logical_h; }
-    else if (screenMode) { *w = (float)screenMode->fbWidth; *h = (float)screenMode->xfbHeight; }
-    else { *w = 802.0f; *h = 460.0f; }
+    else if (screenMode) { *w = (float)gfx_screen_width; *h = (float)gfx_height; }
+    else { *w = (float)gfx_screen_width; *h = (float)gfx_height; }
 }
 
 static volatile mqmsg_t current_frame = NULL;
@@ -2016,6 +2022,7 @@ static PyObject* rendering_init(PyObject *self, PyObject *args) {
 void wiitools_adopt_host_gfx(GXRModeObj *mode, void *back_buffer, mqbox_t empty_q)
 {
     screenMode    = mode;
+    wt_detect_screen_width();
     current_frame = (mqmsg_t)back_buffer;  /* != NULL -> Check Z.2118 besteht */
     frame_empty   = empty_q;
     /* In den Back-Buffer des Hosts zeichnen und (im Flush) direkt anzeigen. */
@@ -3246,7 +3253,7 @@ static PyObject* wpad_init(PyObject *self, PyObject *args)
     s32 r = WPAD_Init();
     g_wpad_inited = 1;
     WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
-    WPAD_SetVRes(WPAD_CHAN_ALL, gfx_width, gfx_height);
+    WPAD_SetVRes(WPAD_CHAN_ALL, gfx_screen_width, gfx_height);
     return PyLong_FromLong((long)r);
 }
 
@@ -4652,7 +4659,7 @@ static PyObject* init(PyObject *self, PyObject *args)
     WPAD_Init();
     g_wpad_inited = 1;
     WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
-    WPAD_SetVRes(WPAD_CHAN_ALL, gfx_width, gfx_height);
+    WPAD_SetVRes(WPAD_CHAN_ALL, gfx_screen_width, gfx_height);
     PAD_Init();
     g_pad_inited = 1;
     return py_none();
@@ -5944,7 +5951,8 @@ PyInit_wiitools(void)
     WIITOOLS_ADD_WPAD_CONST(m, WPAD_BALANCE_BOARD);
     WIITOOLS_ADD_WPAD_CONST(m, WPAD_MAX_WIIMOTES);
     
-    wiitools_add_uint_constant(m, "width",  gfx_width );
+    wt_detect_screen_width();
+    wiitools_add_uint_constant(m, "width",  gfx_screen_width);
     wiitools_add_uint_constant(m, "height", gfx_height);
 
     /* GameCube controller button constants */
