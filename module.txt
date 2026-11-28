@@ -31,14 +31,14 @@
 | `_hashlib`               | Hash-Backend (Wii-Shim → HACL* built-ins)         | ✅ (.py SD-Karte, leitet zu _md5/_sha*/_blake2 weiter) |
 | `_heapq`                 | Prioritätswarteschlangen                          | ✅ |
 | `_hmac`                  | HMAC (HACL*)                                      | ✅ |
-| `_interpchannels`        | Interpreter-Kommunikation                         | ❌ |
-| `_interpqueues`          | Interpreter-Warteschlangen                        | ❌ |
-| `_interpreters`          | Mehrere Python-Interpreter                        | ❌ |
+| `_interpchannels`        | Interpreter-Kommunikation                         | ✅ (.so) |
+| `_interpqueues`          | Interpreter-Warteschlangen                        | ✅ (.so) |
+| `_interpreters`          | Mehrere Python-Interpreter                        | ✅ (.so) |
 | `_io`                    | C-Kern für I/O                                    | ✅ (built-in) |
 | `itertools`              | Iterator-Hilfswerkzeuge                           | ✅ (built-in) |
 | `_json`                  | Schneller JSON-Parser                             | ✅ |
 | `_lsprof`                | Profiler (`cProfile`)                             | ✅ |
-| `_lzma`                  | LZMA/XZ-Kompression                              | ✅ |
+| `_lzma`                  | LZMA/XZ-Kompression                               | ✅ |
 | `marshal`                | Binäres Python-Objektformat                       | ✅ (built-in) |
 | `math`                   | Mathematische Funktionen                          | ✅ |
 | `_md5`                   | MD5-Hashfunktion (HACL*)                          | ✅ |

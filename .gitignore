@@ -105,6 +105,7 @@ zlib/
 zlib2/
 
 wiitest/symbols.map
+wiitest/spam.so
 
 # libffi build/install output (sources tracked, generated dirs are not)
 libffi/build-wii/

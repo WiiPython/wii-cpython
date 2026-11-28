@@ -43,6 +43,7 @@ LDFLAGS += -Wl,-u,_Py_c_neg
 #   sort -u > /tmp/need.txt
 #   comm -23 /tmp/need.txt <(awk '{print $3}' wiitest/symbols.map | sort -u)
 #   # keep only names defined in libpython3.15.a (not intra-.so symbols)
+# (last block: symbols needed by _interpreters/_interpqueues/_interpchannels .so)
 WII_SO_SYMS := \
 	PyObject_GetTypeData PyGILState_Check \
 	_PyArg_ParseStack _Py_IncRef PyUnicode_InternInPlace \
@@ -50,7 +51,21 @@ WII_SO_SYMS := \
 	PyLong_AsUInt32 PyLong_AsUnsignedLongMask PyLong_FromInt32 \
 	wii_dlclose localtime geteuid \
 	pthread_mutex_trylock \
-	pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy
+	pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy \
+	_PyBuffer_ReleaseInInterpreterAndRawFree _PyCode_GetScriptXIData _PyInterpreterConfig_AsDict \
+	_PyInterpreterConfig_InitFromDict _PyInterpreterConfig_InitFromState _PyInterpreterConfig_UpdateFromDict \
+	_PyInterpreterState_GetIDObject _PyInterpreterState_GetWhence _PyInterpreterState_IDDecref \
+	_PyInterpreterState_IDIncref _PyInterpreterState_IsReady _PyInterpreterState_LookUpIDObject \
+	_PyInterpreterState_RequireIDRef _PyObject_CheckXIData PyObject_HasAttrStringWithError \
+	PyObject_Init PyThread_acquire_lock_timed_with_retries PyThread_ParseTimeoutArg \
+	PyUnstable_AtExit _PyXI_ClearResult _PyXIData_FormatNotShareableError \
+	_PyXIData_GetNotShareableErrorType _PyXIData_RegisterClass _PyXIData_UnregisterClass \
+	_PyXI_EndInterpreter _PyXI_Enter _PyXI_ExcInfoAsObject \
+	_PyXI_Exit _PyXI_FormatExcInfo _PyXI_FreeExcInfo \
+	_PyXI_FreeFailure _PyXI_FreeSession _PyXI_GetMainNamespace \
+	_PyXI_GetPreserved _PyXI_InitFailure _PyXI_NewExcInfo \
+	_PyXI_NewFailure _PyXI_NewInterpreter _PyXI_NewSession \
+	_PyXI_Preserve _PyXI_UnwrapNotShareableError
 LDFLAGS += $(foreach s,$(WII_SO_SYMS),-Wl,-u,$(s))
 
 # wii_rules ueberschreibt LIBOGC_LIB immer auf libogc-v1 — direkt von LIBOGC ableiten

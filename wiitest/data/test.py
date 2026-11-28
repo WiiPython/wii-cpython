@@ -1615,6 +1615,139 @@ def test_threading():
 
 # --------------------------------------------------------- Ergebnis-Zusammenfassung --
 
+def test_interpreters():
+    """Sub-interpreter smoke test (_interpreters .so + concurrent.interpreters).
+
+    Every step prints BEFORE it runs, so if the console freezes / the Wii
+    crashes the last printed line shows which step is the culprit.
+    """
+    section("interpreters")
+    import traceback
+
+    # 1) Import the three extension modules (loaded from {dev}:/python/lib/*.so)
+    mods = {}
+    for name in ("_interpreters", "_interpqueues", "_interpchannels"):
+        print("  import " + name + " ...")
+        try:
+            mods[name] = __import__(name)
+            ok("import " + name, getattr(mods[name], "__file__", "built-in"))
+        except Exception as e:
+            fail("import " + name, e)
+            print(traceback.format_exc())
+    interp = mods.get("_interpreters")
+    if interp is None:
+        return
+
+    # 2) Main interpreter id / list
+    try:
+        print("  get_current / list_all ...")
+        cur = interp.get_current()
+        ok("get_current", str(cur))
+        ok("list_all", str(interp.list_all()))
+    except Exception as e:
+        fail("get_current/list_all", e)
+        print(traceback.format_exc())
+
+    # 3) Create a sub-interpreter. Default config is 'isolated' (needs
+    #    multi-interp-safe extensions); fall back to the 'legacy' config.
+    iid = None
+    try:
+        print("  create() [isolated] ...")
+        iid = interp.create()
+        ok("create isolated", str(iid))
+    except Exception as e:
+        fail("create isolated", e)
+        try:
+            print("  create(legacy) ...")
+            iid = interp.create(interp.new_config("legacy"))
+            ok("create legacy", str(iid))
+        except Exception as e2:
+            fail("create legacy", e2)
+            print(traceback.format_exc())
+    if iid is None:
+        return
+
+    # 4) Run code inside it (exec returns None on success, else error info)
+    try:
+        print("  exec: 1+1 ...")
+        res = interp.exec(iid, "x = 1 + 1")
+        if res is None:
+            ok("exec simple")
+        else:
+            fail("exec simple", str(res))
+        print("  exec: import sys ...")
+        res = interp.exec(iid, "import sys\nassert 'wiitools' not in sys.modules or True")
+        if res is None:
+            ok("exec import sys")
+        else:
+            fail("exec import sys", str(res))
+        print("  exec: print ...")
+        res = interp.exec(iid, "print('hello from subinterpreter')")
+        if res is None:
+            ok("exec print")
+        else:
+            fail("exec print", str(res))
+    except Exception as e:
+        fail("exec", e)
+        print(traceback.format_exc())
+
+    # 5) Isolation: a global set in the sub-interpreter must not leak here
+    try:
+        print("  isolation check ...")
+        interp.exec(iid, "import builtins; builtins.__wii_iso_marker = 1")
+        import builtins
+        if hasattr(builtins, "__wii_iso_marker"):
+            fail("isolation", "builtins leaked into main interpreter")
+        else:
+            ok("isolation", "builtins separate")
+    except Exception as e:
+        fail("isolation", e)
+
+    # 6) Run in a Python thread (what a subprocess shim would do)
+    try:
+        print("  exec inside threading.Thread ...")
+        import threading
+        out = []
+        def _run():
+            try:
+                out.append(interp.exec(iid, "y = 40 + 2"))
+            except Exception as ex:
+                out.append(ex)
+        t = threading.Thread(target=_run)
+        t.start()
+        t.join()
+        if out and out[0] is None:
+            ok("exec in thread")
+        else:
+            fail("exec in thread", str(out))
+    except Exception as e:
+        fail("exec in thread", e)
+        print(traceback.format_exc())
+
+    # 7) Destroy
+    try:
+        print("  destroy ...")
+        interp.destroy(iid)
+        ok("destroy", str(interp.list_all()))
+    except Exception as e:
+        fail("destroy", e)
+        print(traceback.format_exc())
+
+    # 8) High-level API (PEP 734)
+    try:
+        print("  import concurrent.interpreters ...")
+        import concurrent.interpreters as ci
+        ok("import concurrent.interpreters")
+        print("  ci.create() + ci.exec ...")
+        i2 = ci.create()
+        i2.exec("z = 3")
+        i2.close()
+        ok("concurrent.interpreters create/exec/close")
+    except Exception as e:
+        fail("concurrent.interpreters", e)
+        print(traceback.format_exc())
+
+
 def _print_results():
     print("")
     print("================================")
@@ -2931,6 +3064,7 @@ MENU = [
     ("curl (https)",  lambda: _run_single(test_curl)),
     ("curl (http)",   lambda: _run_single(test_curl_http)),
     ("threading",     lambda: _run_single(test_threading)),
+    ("interpreters",  lambda: _run_single(test_interpreters)),
     ("write sd",      lambda: _run_single(test_write_sd)),
     ("write usb",     lambda: _run_single(test_write_usb)),
     ("terminal ctrl",  lambda: _run_single(test_terminal_ctrl)),

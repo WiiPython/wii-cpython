@@ -752,6 +752,9 @@ SO_TARGETS := \
     $(SO_OUT_DIR)/_asyncio.so \
     $(SO_OUT_DIR)/_queue.so \
     $(SO_OUT_DIR)/_heapq.so \
+    $(SO_OUT_DIR)/_interpreters.so \
+    $(SO_OUT_DIR)/_interpqueues.so \
+    $(SO_OUT_DIR)/_interpchannels.so \
     $(SO_OUT_DIR)/array.so \
     $(SO_OUT_DIR)/xxsubtype.so \
     $(SO_OUT_DIR)/xxlimited.so \
@@ -808,6 +811,18 @@ $(SO_OUT_DIR)/_queue.so: $(MAKEFILE_DIR)Modules/_queuemodule.c
 	$(SO_CC) $(SO_CFLAGS) $(SO_LDFLAGS) -DPy_BUILD_CORE_MODULE $< -o $@ $(SO_LIBS)
 
 $(SO_OUT_DIR)/_heapq.so: $(MAKEFILE_DIR)Modules/_heapqmodule.c
+	@mkdir -p $(SO_OUT_DIR)
+	$(SO_CC) $(SO_CFLAGS) $(SO_LDFLAGS) -DPy_BUILD_CORE_MODULE $< -o $@ $(SO_LIBS)
+
+$(SO_OUT_DIR)/_interpreters.so: $(MAKEFILE_DIR)Modules/_interpretersmodule.c
+	@mkdir -p $(SO_OUT_DIR)
+	$(SO_CC) $(SO_CFLAGS) $(SO_LDFLAGS) -DPy_BUILD_CORE_MODULE $< -o $@ $(SO_LIBS)
+
+$(SO_OUT_DIR)/_interpqueues.so: $(MAKEFILE_DIR)Modules/_interpqueuesmodule.c
+	@mkdir -p $(SO_OUT_DIR)
+	$(SO_CC) $(SO_CFLAGS) $(SO_LDFLAGS) -DPy_BUILD_CORE_MODULE $< -o $@ $(SO_LIBS)
+
+$(SO_OUT_DIR)/_interpchannels.so: $(MAKEFILE_DIR)Modules/_interpchannelsmodule.c
 	@mkdir -p $(SO_OUT_DIR)
 	$(SO_CC) $(SO_CFLAGS) $(SO_LDFLAGS) -DPy_BUILD_CORE_MODULE $< -o $@ $(SO_LIBS)
 
