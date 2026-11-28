@@ -2016,6 +2016,107 @@ def test_kill():
     step("system alive after kills", t_after)
 
 
+def test_os_proc():
+    """os.getpid/getppid/kill/waitpid/wait/spawn* on the in-process "processes"."""
+    section("os process functions")
+    import traceback, time, subprocess
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    import os
+
+    def t_ids():
+        assert os.getpid() == 1 and os.getppid() == 0, (os.getpid(), os.getppid())
+        return "pid=%d ppid=%d" % (os.getpid(), os.getppid())
+    step("getpid / getppid", t_ids)
+
+    def t_child_ids():
+        r = subprocess.run(["python", "-c",
+                            "import os; print(os.getpid(), os.getppid())"],
+                           capture_output=True, text=True)
+        cpid, cppid = map(int, r.stdout.split())
+        assert cppid == os.getpid() and cpid != os.getpid(), r.stdout
+        return "child pid=%d ppid=%d" % (cpid, cppid)
+    step("python child sees its own pid", t_child_ids)
+
+    def t_spawn_wait():
+        rc = os.spawnl(os.P_WAIT, "sh", "sh", "-c", "exit 3")
+        assert rc == 3, rc
+        rc = os.spawnv(os.P_WAIT, "echo", ["echo", "spawned"])
+        assert rc == 0, rc
+        return "rc 3 and 0"
+    step("spawnl/spawnv P_WAIT", t_spawn_wait)
+
+    def t_spawn_nowait():
+        pid = os.spawnlp(os.P_NOWAIT, "sh", "sh", "-c", "exit 7")
+        assert pid > 1, pid
+        got, status = os.waitpid(pid, 0)
+        assert got == pid and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 7, (got, status)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            return "pid %d, exit 7, then ECHILD" % pid
+        raise AssertionError("second waitpid did not raise ChildProcessError")
+    step("spawn P_NOWAIT + waitpid", t_spawn_nowait)
+
+    def t_wnohang():
+        pid = os.spawnlp(os.P_NOWAIT, "sleep", "sleep", "30")
+        assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+        os.kill(pid, 9)
+        got, status = os.waitpid(pid, 0)
+        assert got == pid and os.WIFSIGNALED(status) and os.WTERMSIG(status) == 9, status
+        return "WNOHANG -> (0,0), killed -> signal 9"
+    step("WNOHANG + os.kill", t_wnohang)
+
+    def t_wait_any():
+        a = os.spawnlp(os.P_NOWAIT, "sh", "sh", "-c", "exit 1")
+        b = os.spawnlp(os.P_NOWAIT, "sh", "sh", "-c", "exit 2")
+        seen = {}
+        for _ in range(2):
+            pid, st = os.wait()
+            seen[pid] = os.WEXITSTATUS(st)
+        assert seen == {a: 1, b: 2}, seen
+        try:
+            os.wait()
+        except ChildProcessError:
+            return "both reaped, then ECHILD"
+        raise AssertionError("wait() without children did not raise")
+    step("os.wait()", t_wait_any)
+
+    def t_kill_popen():
+        p = subprocess.Popen(["sleep", "30"])
+        time.sleep(0.2)
+        os.kill(p.pid, 0)                  # exists
+        os.kill(p.pid, 15)
+        assert p.wait() == -15, p.returncode
+        try:
+            os.kill(p.pid, 0)
+        except ProcessLookupError:
+            return "kill(15) -> -15, then ESRCH"
+        raise AssertionError("kill of a reaped pid did not raise")
+    step("os.kill on a Popen child", t_kill_popen)
+
+    def t_errors():
+        for fn, exc in ((lambda: os.kill(99999, 0), ProcessLookupError),
+                        (lambda: os.waitpid(99999, 0), ChildProcessError),
+                        (lambda: os.spawnl(os.P_WAIT, "no-such-prog-xyz", "x"), OSError)):
+            try:
+                fn()
+            except exc:
+                continue
+            raise AssertionError("no %s" % exc.__name__)
+        return "ESRCH / ECHILD / OSError"
+    step("error cases", t_errors)
+
+
 def test_paths():
     """sd:/ and usb:/ must behave like drives (wiipath.py): no 'sd:/sd:/x'."""
     section("paths")
@@ -3734,6 +3835,7 @@ MENU = [
     ("interpreters",  lambda: _run_single(test_interpreters)),
     ("subprocess",    lambda: _run_single(test_subprocess)),
     ("kill children", lambda: _run_single(test_kill)),
+    ("os.kill/waitpid/spawn", lambda: _run_single(test_os_proc)),
     ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
     ("stress (hostile children)", lambda: _run_single(test_stress)),
     ("DANGER: py child eats all memory", lambda: _run_single(_danger("heap"))),

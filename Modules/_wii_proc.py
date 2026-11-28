@@ -27,6 +27,7 @@ import errno
 import time
 import threading
 import collections
+import weakref
 
 PIPE = -1
 STDOUT = -2
@@ -74,6 +75,12 @@ def trace(on=True):
 
 _pid_lock = threading.Lock()
 _next_pid = [100]
+# pid -> Proc, for os.kill()/os.waitpid().  _procs is weak (a Popen that is
+# garbage collected just disappears); _owned keeps the children started by
+# os.spawn*(P_NOWAIT) alive until somebody waits for them.  Both are per
+# interpreter: a child can only see the processes it started itself.
+_procs = weakref.WeakValueDictionary()
+_owned = {}
 _ctx_lock = threading.RLock()
 _inherit = collections.deque()      # (fd, bytes) written by child threads
 
@@ -320,6 +327,8 @@ class Proc:
         with _pid_lock:
             _next_pid[0] += 1
             self.pid = _next_pid[0]
+        _procs[self.pid] = self
+        self._waited = False
         self.argv = argv
         self.returncode = None
         self.done = threading.Event()
@@ -381,6 +390,7 @@ class Proc:
     def _reap(self):
         # On the Wii nothing frees the stack of a thread that is not joined
         # (libogc has no pthread_detach), so join it as soon as it is finished.
+        self._waited = True          # waitpid() of this pid: ECHILD from now on
         t, self._t = self._t, None
         if t is not None and t is not threading.current_thread():
             t.join(2.0)
@@ -410,6 +420,108 @@ def system(cmd):
     p = spawn(["sh", "-c", cmd])
     rc = p.wait()
     return ((rc & 0xff) << 8) if rc >= 0 else ((-rc) & 0x7f)
+
+
+# ------------------------------------------------ os.kill / waitpid / spawn* --
+# Installed (as lazy wrappers) by the start-up patches in Python/pylifecycle.c.
+# The pid is Proc.pid (the same number Popen.pid and the trace log show).
+def _wait_status(rc):
+    """Exit code / -signal -> POSIX wait status."""
+    return ((rc & 0xff) << 8) if rc >= 0 else ((-rc) & 0x7f)
+
+
+def _find_proc(pid):
+    return _owned.get(pid) or _procs.get(pid)
+
+
+def os_kill(pid, sig):
+    sig = int(sig)
+    if pid == os.getpid():
+        if sig:
+            import signal
+            signal.raise_signal(sig)
+        return
+    if pid <= 0:
+        raise OSError(errno.ENOSYS, "process groups are not supported on the Wii")
+    p = _find_proc(pid)
+    if p is None or p._waited:
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+    if sig and not p.done.is_set():
+        p.kill(sig)
+
+
+def os_waitpid(pid, options=0):
+    nohang = bool(options & 1)             # WNOHANG
+    while True:
+        if pid > 0:
+            p = _find_proc(pid)
+            cands = [p] if p is not None and not p._waited else []
+        else:                              # -1 / 0 / <-1: any child
+            cands = {}
+            for q in list(_owned.values()) + list(_procs.values()):
+                if not q._waited:
+                    cands[q.pid] = q
+            cands = list(cands.values())
+        if not cands:
+            raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD))
+        for p in cands:
+            if p.done.is_set():
+                p.wait()                   # drains output, joins the thread
+                _owned.pop(p.pid, None)
+                return p.pid, _wait_status(p.returncode)
+        _drain()
+        if nohang:
+            return 0, 0
+        if len(cands) == 1:
+            cands[0].done.wait(0.02)
+        else:
+            time.sleep(0.02)
+
+
+def os_wait():
+    return os_waitpid(-1, 0)
+
+
+def os_spawnve(mode, file, args, env=None):
+    if mode not in (0, 1):                 # P_WAIT, P_NOWAIT(O)
+        raise OSError(errno.ENOSYS, "only P_WAIT and P_NOWAIT are supported")
+    argv = [os.fsdecode(a) for a in args]
+    if file:
+        file = os.fsdecode(file)
+        if argv:
+            argv[0] = file
+        else:
+            argv = [file]
+    if not argv or not argv[0]:
+        raise ValueError("spawn: argv must not be empty")
+    if env is not None:
+        env = {os.fsdecode(k): os.fsdecode(v) for k, v in env.items()}
+    p = spawn(argv, env=env)
+    if mode == 0:
+        rc = p.wait()
+        return rc                          # exit code, or -signal
+    _owned[p.pid] = p
+    return p.pid
+
+
+def os_spawnv(mode, file, args):
+    return os_spawnve(mode, file, args, None)
+
+
+os_spawnvp = os_spawnv                      # a bare name is looked up by _resolve
+os_spawnvpe = os_spawnve
+
+
+def os_spawnl(mode, file, *args):
+    return os_spawnve(mode, file, args, None)
+
+
+def os_spawnle(mode, file, *args):
+    return os_spawnve(mode, file, args[:-1], args[-1])
+
+
+os_spawnlp = os_spawnl
+os_spawnlpe = os_spawnle
 
 
 # ---------------------------------------------------------------- resolving --
@@ -661,6 +773,12 @@ if wii_patch_src:
     except BaseException:
         import traceback
         traceback.print_exc()
+# os.getpid()/os.getppid() of this child (see the patches: os._wii_ids)
+try:
+    import os as _o2
+    _o2._wii_ids[:] = [wii_pid, wii_ppid]
+except Exception:
+    pass
 # os._exit() and os.abort() would end the WHOLE Wii (libc _exit / abort, not just
 # this child).  A child must only be able to end itself: turn them into SystemExit.
 try:
@@ -753,6 +871,7 @@ def _py_runner(pyargs):
         qkill = ci.create_queue()
         interp.prepare_main(qin=qin, qout=qout, qkill=qkill, wii_argv=tuple(argv),
                             wii_mode=mode, wii_target=target,
+                            wii_pid=stdout._p.pid, wii_ppid=os.getpid(),
                             # the Wii startup patches (pylifecycle.c) for the child
                             wii_patch_src=getattr(sys, "_wii_patch_src", ""))
         feeder = _helper_thread(_feed_stdin, (stdin, qin))
