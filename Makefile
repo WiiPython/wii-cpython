@@ -130,7 +130,7 @@ FROZEN_HEADERS := $(shell sed -n 's/^#include "frozen_modules\/\(.*\)"/Python\/f
 .PHONY: all clean configure libpython build-host python curl ssl wiitest	\
  		regen-importlib frozen-modules bitmap bitmap-clean wiitest-clean py \
  		gdbm gdbm-clean xz xz-clean uuid uuid-clean glibc glibc-clean \
- 		pip-sd pip-sd-clean so-modules so-modules-clean
+ 		pip-sd pip-sd-clean so-modules so-modules-clean bin-modules bin-modules-clean
 
 all: wiitest
 
@@ -251,13 +251,23 @@ GLIBC_OBJ := $(GLIBC_OUT)/wii_dlfcn.o
 
 glibc: $(GLIBC_LIB)
 
-$(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h
+# wii_spawn.c (program launcher: ELF main() on an LWP thread with redirected
+# stdio) lives in the same library as the loader it builds on.
+GLIBC_SPAWN_OBJ := $(GLIBC_OUT)/wii_spawn.o
+GLIBC_LOG_OBJ   := $(GLIBC_OUT)/wii_log.o
+
+$(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h \
+              $(GLIBC_DIR)/wii_spawn.c $(GLIBC_DIR)/wii_spawn.h \
+              $(GLIBC_DIR)/wii_log.c $(GLIBC_DIR)/wii_log.h
 	@mkdir -p "$(GLIBC_OUT)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_dlfcn.c" -o "$(GLIBC_OBJ)"
-	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)"
+	$(CC) $(CFLAGS) $(CFLAGS_WII) -ffixed-r14 -c "$(GLIBC_DIR)/wii_spawn.c" -o "$(GLIBC_SPAWN_OBJ)"
+	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_log.c" -o "$(GLIBC_LOG_OBJ)"
+	@rm -f "$(GLIBC_LIB)"
+	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)"
 
 glibc-clean:
-	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_LIB)"
+	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_LIB)"
 
 # .a-Dateien der jeweils ANDEREN libogc-Variante duerfen nicht nach $(LIB_DIR)
 # kopiert werden (gleiche Dateinamen!) -> beim Einsammeln ausschliessen.
@@ -772,9 +782,11 @@ SO_TARGETS := \
 
 SO_PY_TARGETS := \
     $(SO_OUT_DIR)/_hashlib.py \
-    $(SO_OUT_DIR)/mmap.py
+    $(SO_OUT_DIR)/mmap.py \
+    $(SO_OUT_DIR)/_wii_proc.py \
+    $(SO_OUT_DIR)/wiipath.py
 
-so-modules: $(SO_TARGETS) $(SO_PY_TARGETS)
+so-modules: $(SO_TARGETS) $(SO_PY_TARGETS) bin-modules
 	@echo "so-modules: $(words $(SO_TARGETS)) .so + $(words $(SO_PY_TARGETS)) .py -> $(SO_OUT_DIR)"
 
 $(SO_OUT_DIR)/_bisect.so: $(MAKEFILE_DIR)Modules/_bisectmodule.c
@@ -910,6 +922,44 @@ $(SO_OUT_DIR)/mmap.py: $(MAKEFILE_DIR)Modules/mmap_wii.py
 	@mkdir -p $(SO_OUT_DIR)
 	cp $< $@
 
+# Wii process layer (subprocess/os.system emulation, see the module docstring)
+$(SO_OUT_DIR)/_wii_proc.py: $(MAKEFILE_DIR)Modules/_wii_proc.py
+	@mkdir -p $(SO_OUT_DIR)
+	cp $< $@
+
+# Device-aware path functions for sd:/ usb:/ (ntpath-like drives, posix rules);
+# installed into posixpath/os.path/pathlib at start-up, see Modules/wiipath.py
+$(SO_OUT_DIR)/wiipath.py: $(MAKEFILE_DIR)Modules/wiipath.py
+	@mkdir -p $(SO_OUT_DIR)
+	cp $< $@
+
+
+# ---------------------------------------------------------------------------
+# bin-modules: PPC-ELF *programs* (wiibin/*.c) -> {dev}:/python/bin/<name>
+# Built like the .so modules (-fPIC -shared, exports main).  They are started
+# by dlfcn/wii_spawn.c (wiitools.elf_start) on an LWP thread with redirected
+# stdio, so subprocess.run(["hello"]) works.  Programs that do not build or run
+# are simply left out of wiibin/.  Symbols they need from libc must be kept in
+# the .dol (see WII_SO_SYMS in wiitest/Makefile) and appear in symbols.map.
+# ---------------------------------------------------------------------------
+# Stack-overflow check in every function prologue: r14 holds the lowest allowed stack
+# address (set by dlfcn/wii_spawn.c, which is built with -ffixed-r14 too); `twllt` traps
+# below it and wii_fault_panic ends only that program (instead of corrupting memory).
+BIN_STACK_CHECK := -ffixed-r14 -fstack-limit-register=r14
+BIN_OUT_DIR := $(WII_FOLDER)/python/bin
+BIN_SRCS    := $(wildcard $(MAKEFILE_DIR)wiibin/*.c)
+BIN_TARGETS := $(patsubst $(MAKEFILE_DIR)wiibin/%.c,$(BIN_OUT_DIR)/%,$(BIN_SRCS))
+
+bin-modules: $(BIN_TARGETS)
+	@echo "bin-modules: $(words $(BIN_TARGETS)) programs -> $(BIN_OUT_DIR)"
+
+$(BIN_OUT_DIR)/%: $(MAKEFILE_DIR)wiibin/%.c
+	@mkdir -p $(BIN_OUT_DIR)
+	$(SO_CC) $(SO_CFLAGS) $(BIN_STACK_CHECK) -MF /dev/null $(SO_LDFLAGS) $< $(MAKEFILE_DIR)wiibin/support/eabi.c -o $@ $(SO_LIBS)
+
+bin-modules-clean:
+	@rm -rf $(BIN_OUT_DIR)
+
 FFI_DIR     := $(MAKEFILE_DIR)libffi
 FFI_BUILD   := $(FFI_DIR)/build-wii
 FFI_INSTALL := $(FFI_DIR)/install-wii
@@ -963,6 +1013,7 @@ libffi-clean:
 
 so-modules-clean:
 	@rm -f $(SO_TARGETS) $(SO_PY_TARGETS)
+	@rm -rf $(BIN_OUT_DIR)
 	@echo "so-modules-clean: done"
 
 clean: wiitest-clean bitmap-clean glibc-clean pip-sd-clean libffi-clean

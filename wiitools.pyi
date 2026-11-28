@@ -1053,3 +1053,98 @@ def net_ioctl(fd: int, cmd: int, arg: int = 0) -> int: ...
 def net_poll(fds: list[tuple[int, int]], timeout_ms: int) -> list[tuple[int, int]]:
     """Eingabe: [(fd, events), ...]  ->  Ausgabe: [(fd, revents), ...]."""
     ...
+
+# --------------- ELF program launcher (dlfcn/wii_spawn.c) ---------------
+# Run a PPC-ELF *program* (a -fPIC -shared object exporting main, built like the
+# .so modules) on its own LWP thread.  The thread's stdio (printf/puts/fgets...)
+# is redirected to in-memory ring buffers; exit()/abort() end only that thread.
+# All calls are non-blocking - pump them from a Python thread (see
+# Modules/_wii_proc.py).  Raw write(1, ...) / read(0, ...) are NOT redirected.
+def elf_start(path: str, argv: list[str] | tuple[str, ...]) -> int:
+    """Load *path* and run ``main(argc, argv)`` on a new thread. Returns a small
+    integer handle. Raises OSError if loading fails (message from the loader,
+    e.g. an unresolved symbol) or too many programs are running."""
+    ...
+
+def elf_stdin_write(handle: int, data: bytes) -> int:
+    """Non-blocking stdin feed. Returns the bytes accepted (0 = buffer full,
+    retry later) or -1 if the program closed its stdin."""
+    ...
+
+def elf_stdin_close(handle: int) -> None:
+    """Signal EOF on the program's stdin."""
+    ...
+
+def elf_read(handle: int, fd: int, n: int = 4096) -> bytes | None:
+    """Non-blocking read of stdout (fd=1) or stderr (fd=2). ``b""`` means
+    nothing available yet, ``None`` means end of stream."""
+    ...
+
+def elf_poll(handle: int) -> int | None:
+    """Exit status once main() has returned, otherwise None."""
+    ...
+
+def elf_free(handle: int) -> None:
+    """Join the thread and release the program. OSError if still running."""
+    ...
+
+def elf_kill(handle: int, force: bool = False) -> bool:
+    """Kill a running ELF program. ``force=False``: it ends (status 137) the next
+    time it touches stdin/stdout/stderr - this also wakes a program that is blocked
+    in a read or in a full stdout buffer. ``force=True`` additionally parks its
+    thread (for a pure compute loop without any I/O); its memory and module image
+    are leaked and it never runs again. Returns True once it is finished/stopped,
+    False if it is still running (retry with force=True after a short grace
+    period; may also return False if it is inside a ring-buffer operation)."""
+    ...
+
+# --------------- Thread helpers (killing runaway sub-interpreter threads) ---------------
+def reclaim_interp(interp_id: int) -> int:
+    """End a sub-interpreter whose thread(s) had to be force-stopped.
+
+    A parked (``lwp_suspend``) child thread keeps the interpreter's own GIL for
+    ever, and ``Py_Finalize()`` would later wait for that GIL and hang the app at
+    the end. This parks every OS thread of the interpreter, releases its GIL on the
+    holder's behalf and finalizes it with ``Py_EndInterpreter()`` (leftover
+    ``threading`` threads are removed too), so nothing is left behind. Returns the
+    number of threads parked. After this the ``Interpreter`` object is dead:
+    do not call ``close()`` (its ``__del__`` ignores the missing interpreter).
+    Raises ValueError for an unknown id, RuntimeError for the caller's own
+    interpreter."""
+    ...
+
+def lwp_self() -> int:
+    """Handle of the calling LWP thread (the ``T...`` id in python-trace.log)."""
+    ...
+
+def lwp_set_priority(prio: int) -> None:
+    """Set the priority of the CALLING thread (LWP scale 0..127: 127 = highest,
+    0 = lowest; internally KThread priority = 127 - prio). Python threads
+    (pthread_create) already run at the lowest level, 0; anything higher outranks
+    them and a compute loop there starves the whole interpreter (there is no time
+    slicing across priorities). ValueError outside 0..127."""
+    ...
+
+def lwp_suspend(thread_id: int) -> int:
+    """LWP_SuspendThread(): park that thread forever. Last resort to stop a
+    runaway sub-interpreter thread; it may leave locks held. Refuses to suspend
+    the calling thread (ValueError). Returns the libogc result code."""
+    ...
+
+# --------------- Durable trace log (dlfcn/wii_log.c) ---------------
+# Each call opens {sd,usb}:/python-trace.log, appends and CLOSES it again. libfat
+# only commits to the card on close, so the lines survive an assert, a crash or
+# a hang: the last line in the file shows where the program died.  Costs one
+# FAT open/write/close per call (a few ms) - log milestones, not inner loops.
+# C code uses the same file (spawn milestones, ASSERT/ABORT lines).
+def log(msg: str) -> None:
+    """Append "[<ms> T<thread>] msg" as one line to the durable trace log."""
+    ...
+
+def log_raw(data: str | bytes) -> None:
+    """Append *data* unchanged (no timestamp, no newline added)."""
+    ...
+
+def log_path() -> str:
+    """Path of the trace log in use, or "" before the first successful write."""
+    ...

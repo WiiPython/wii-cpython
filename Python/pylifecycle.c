@@ -1544,6 +1544,7 @@ pyinit_main(PyThreadState *tstate)
 
 #ifdef __WII__
 #include <fat.h>
+#include <ogc/lwp.h>          /* LWP_SetThreadPriority, LWP_GetSelf */
 #include <dirent.h>               // opendir() for device-availability probe
 #include <sys/stat.h>            // mkdir() for the pip config dir
 #include <string.h>              // strcmp/strncmp/strchr for config.ini parsing
@@ -1798,6 +1799,14 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         ? import_paths[0] : "python";
 
 #if defined(WII_BUILD)
+    /* Priority scale: LWP 127 = highest, 0 = lowest, and there is no time
+     * slicing between threads of equal priority.  Child programs run at LWP 0
+     * (dlfcn/wii_spawn.c); the calling (main) thread and every Python thread
+     * (Modules/_threadmodule.c) must be strictly above, or a busy loop in a child
+     * starves them all.  Set it explicitly instead of relying on the libogc
+     * default of the main thread. */
+    LWP_SetThreadPriority(LWP_GetSelf(), 64);
+
     if (!fatInitDefault()) {
         PyStatus s;
         s._type = _PyStatus_TYPE_ERROR;
@@ -1996,8 +2005,13 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         PyErr_Clear();
     }
 
-    /* Install Wii SD/USB source finder (from test.py). */
-    (void)PyRun_SimpleString(
+    /* Install the Wii startup patches (abspath/isabs for 'sd:/', uname, umask,
+     * sysconf, chmod, replace, os.system, ...).  The script is kept as a string so
+     * it can ALSO be run inside every sub-interpreter: a new interpreter has its
+     * own fresh os/posixpath/importlib without these patches (e.g. runpy.run_path
+     * produced 'sd:/sd:/...').  It is exposed as sys._wii_patch_src below and
+     * handed to children by Modules/_wii_proc.py. */
+    static const char wii_patch_src[] =
         "import sys, os\n"
         "import importlib.machinery\n"
         "\n"
@@ -2039,6 +2053,16 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         "    return _wii_abspath(p)\n"
         "_pp.realpath = _wii_realpath\n"
         "os.path.realpath = _wii_realpath\n"
+        "# Full device-aware path module (python/lib/wiipath.py): 'sd:' / 'usb:' are\n"
+        "# drives like 'C:' on Windows - isabs/join/split/dirname/normpath/abspath/\n"
+        "# relpath/commonpath and pathlib.  It replaces the functions inside posixpath\n"
+        "# (so os.path and every importer see it).  The three small patches above are\n"
+        "# only the fallback for a card without wiipath.py.\n"
+        "try:\n"
+        "    import wiipath as _wiipath\n"
+        "    _wiipath.install()\n"
+        "except ImportError:\n"
+        "    pass\n"
         "# _path_isabs in _bootstrap_external.py is fixed in the source, but the\n"
         "# runtime patch here stays as a fallback (active even before regen-importlib).\n"
         "import importlib._bootstrap_external as _be\n"
@@ -2070,6 +2094,12 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         "    _UnameResult = _coll.namedtuple('uname_result',\n"
         "        'sysname nodename release version machine')\n"
         "    os.uname = lambda: _UnameResult('Wii', 'wii', '1.0', 'libogc', 'powerpc')\n"
+        "# os.system(): newlib system() is a stub.  Route it to the in-process\n"
+        "# Wii process layer (built-in shell, python sub-interpreters).\n"
+        "def _wii_system(command):\n"
+        "    import _wii_proc\n"
+        "    return _wii_proc.system(command)\n"
+        "os.system = _wii_system\n"
         "# os.umask: FAT/libfat has no Unix permission mask; pip's current_umask()\n"
         "# calls os.umask(0).  Return 0 (0o666 & ~0 == 0o666, fine on FAT).\n"
         "if not hasattr(os, 'umask'):\n"
@@ -2291,7 +2321,19 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         "        return None\n"
         "sys.meta_path.insert(0, WiiSourceFinder())\n"
 #endif
-    );
+    ;
+    (void)PyRun_SimpleString(wii_patch_src);
+    {
+        /* hand the same script to sub-interpreters (see above) */
+        PyObject *src = PyUnicode_FromString(wii_patch_src);
+        if (src != NULL) {
+            (void)PySys_SetObject("_wii_patch_src", src);
+            Py_DECREF(src);
+        }
+        else {
+            PyErr_Clear();
+        }
+    }
 
 #if defined(WII_BUILD)
     /* Symbol-Map laden: Wii-Aequivalent zu --export-dynamic.
@@ -2300,9 +2342,13 @@ Py_Init_Custom(const char** import_paths, size_t *count,
      * Failure is non-fatal: .so imports will crash, but pure-Python code works. */
     if (wii_symmap[0]) {
         long n = wii_dl_load_symbol_map(wii_symmap);
-        if (n < 0)
+        if (n < 0) {
+            extern const char *wii_dlerror(void);
+            const char *why = wii_dlerror();
             PySys_WriteStderr("wii_dl: warning: symbol map not loaded (%s) "
-                              "-- .so imports will fail\n", wii_symmap);
+                              "-- .so imports will fail\n  reason: %s\n",
+                              wii_symmap, why ? why : "unknown");
+        }
         else
             PySys_WriteStderr("wii_dl: loaded %ld symbols from %s\n",
                               n, wii_symmap);

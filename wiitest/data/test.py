@@ -15,9 +15,11 @@ w.init()
 # pip-Output und Tracebacks) auf der SD nachlesbar.  Pro write() wird geflusht,
 # damit bei einem Crash die letzte Zeile sicher auf der SD ist.
 class _Tee:
-    def __init__(self, term, logf):
+    def __init__(self, term, logf, tag=""):
         self._term = term
         self._logf = logf
+        self._tag = tag          # "" = stdout, "ERR " = stderr
+        self._buf = ""
     def write(self, s):
         try:
             self._term.write(s)
@@ -48,7 +50,9 @@ try:
     _LOGPATH = sys.prefix + "-log-crash.log"
     _LOGF = open(_LOGPATH, "w")
     sys.stdout = _Tee(sys.stdout, _LOGF)
-    sys.stderr = _Tee(sys.stderr, _LOGF)
+    sys.stderr = _Tee(sys.stderr, _LOGF, "ERR ")
+    w.log("=== test.py started ===")
+    print("durable trace log: " + (w.log_path() or "(card not writable)"))
     print("=== log start (tee -> " + _LOGPATH + ") ===")
 except Exception as _e:
     print("(tee setup failed: " + repr(_e) + ")")
@@ -1748,6 +1752,655 @@ def test_interpreters():
         print(traceback.format_exc())
 
 
+def test_subprocess():
+    """os.system / subprocess on the Wii (in-process emulation, see _wii_proc).
+
+    Each step prints BEFORE it runs so a hang/crash shows the culprit."""
+    section("subprocess")
+    import traceback
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()          # commit the log to the card BEFORE the risky step
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    import os, subprocess
+    step("import _wii_proc", lambda: __import__("_wii_proc").__file__)
+
+    def t_system():
+        rc = os.system("echo from-os-system")
+        assert rc == 0, rc
+        return "rc=0"
+    step("os.system echo", t_system)
+
+    def t_run_builtin():
+        r = subprocess.run(["echo", "hello"], capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout == "hello\n", r
+        return repr(r.stdout)
+    step("subprocess.run echo", t_run_builtin)
+
+    def t_shell_pipe():
+        out = subprocess.check_output("echo abc | grep b", shell=True, text=True)
+        assert out == "abc\n", out
+        return repr(out)
+    step("shell pipe", t_shell_pipe)
+
+    def t_exit_code():
+        assert subprocess.run("exit 5", shell=True).returncode == 5
+        try:
+            subprocess.check_call(["false"])
+        except subprocess.CalledProcessError as e:
+            return "CalledProcessError rc=" + str(e.returncode)
+        raise AssertionError("no CalledProcessError")
+    step("exit codes", t_exit_code)
+
+    def t_notfound():
+        try:
+            subprocess.run(["no_such_cmd_xyz"])
+        except FileNotFoundError:
+            return "FileNotFoundError"
+        raise AssertionError("expected FileNotFoundError")
+    step("command not found", t_notfound)
+
+    def t_files():
+        d = sys.prefix + "/tmp"
+        os.makedirs(d, exist_ok=True)
+        f = d + "/_proc_test.txt"
+        subprocess.run("echo line1 > " + f + "; echo line2 >> " + f, shell=True, check=True)
+        out = subprocess.check_output(["cat", f], text=True)
+        subprocess.run(["rm", f], check=True)
+        assert out == "line1\nline2\n", out
+        return "redirect+cat+rm"
+    step("redirects / files", t_files)
+
+    def t_elf_hello():
+        # native PPC-ELF program from {dev}:/python/bin (wiibin/hello.c):
+        # stdout/stderr are redirected like stdout=PIPE, exit(3) ends only its thread
+        r = subprocess.run(["hello", "a", "b"], capture_output=True, text=True)
+        assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
+        assert "argc=3" in r.stdout and "argv[1]=a" in r.stdout, r.stdout
+        assert "goes to stderr" in r.stderr, r.stderr
+        return "rc=3 argc=3 stderr ok"
+    step("ELF program hello (bin/)", t_elf_hello)
+
+    def t_elf_upper():
+        r = subprocess.run(["upper"], input="elf stdin\n", capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout == "ELF STDIN\n", (r.returncode, r.stdout)
+        return repr(r.stdout)
+    step("ELF program upper (stdin)", t_elf_upper)
+
+    def t_elf_pipe():
+        out = subprocess.check_output("echo shell | upper", shell=True, text=True)
+        assert out == "SHELL\n", out
+        return repr(out)
+    step("shell pipe into ELF program", t_elf_pipe)
+
+    def t_elf_assert():
+        # a failing child must NOT take the whole system down (no jump to the
+        # system menu): only that program ends, with 134 and the message on stderr
+        r = subprocess.run(["fail", "assert"], capture_output=True, text=True)
+        assert r.returncode == 134, (r.returncode, r.stdout, r.stderr)
+        assert "assertion" in r.stderr and "deliberate" in r.stderr, r.stderr
+        return "rc=134, system still alive"
+    step("child assert() does not kill the system", t_elf_assert)
+
+    def t_elf_abort():
+        r = subprocess.run(["fail", "abort"], capture_output=True, text=True)
+        assert r.returncode == 134 and "abort() called" in r.stderr, (r.returncode, r.stderr)
+        return "rc=134, system still alive"
+    step("child abort() does not kill the system", t_elf_abort)
+
+    def t_elf_exit7():
+        assert subprocess.run(["fail", "exit"]).returncode == 7
+        return "rc=7"
+    step("child exit(7)", t_elf_exit7)
+
+    def t_python_child():
+        r = subprocess.run([sys.executable, "-c",
+                            "import sys; print('child', sys.argv[1:]); sys.exit(3)", "a", "b"],
+                           capture_output=True, text=True)
+        assert r.returncode == 3 and "child ['a', 'b']" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        return r.stdout.strip()
+    step("python child (sub-interpreter)", t_python_child)
+
+    def t_python_stdin():
+        r = subprocess.run(["python", "-c", "import sys; print(sys.stdin.read().upper(), end='')"],
+                           input="wii\n", capture_output=True, text=True)
+        assert r.stdout == "WII\n", r
+        return repr(r.stdout)
+    step("python child stdin", t_python_stdin)
+
+    def t_python_err():
+        r = subprocess.run(["python", "-c", "raise ValueError('boom')"],
+                           capture_output=True, text=True)
+        assert r.returncode == 1 and "ValueError: boom" in r.stderr, r
+        return "traceback captured"
+    step("python child exception", t_python_err)
+
+    def t_child_runpy():
+        # Does runpy import inside a sub-interpreter?  (shows the REAL error if not)
+        # (runpy is a FROZEN module: it has no __file__, so print its name)
+        r = subprocess.run([sys.executable, "-c",
+                            "import runpy; print('runpy ok:', runpy.__name__, "
+                            "getattr(runpy, '__file__', '<frozen>'))"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print("child stderr:\n" + r.stderr)
+        assert r.returncode == 0, "import runpy failed in the child: " + r.stderr[-400:]
+        return r.stdout.strip()
+    step("python child: import runpy", t_child_runpy)
+
+    def t_child_runpy_file():
+        # same thing runpy.run_path does for a script path on sd:/
+        path = sys.prefix + "/main2.py"
+        if not os.path.exists(path):
+            return "skipped (no " + path + ")"
+        r = subprocess.run([sys.executable, "-c",
+                            "import runpy,sys; runpy.run_path(%r, run_name='__main__')" % path],
+                           capture_output=True, text=True)
+        print("runpy.run_path -> rc=%d\n%s%s" % (r.returncode, r.stdout, r.stderr[-600:]))
+        # needs the Wii startup patches inside the child (sys._wii_patch_src):
+        # without them os.path.abspath('sd:/x') gives 'sd:/sd:/x' -> OSError
+        assert r.returncode == 0 and "hello from main2.py" in r.stdout, \
+            "rc=%d stderr=%r" % (r.returncode, r.stderr[-300:])
+        return "rc=0 (Wii path patches active in the child)"
+    step("python child: runpy.run_path(main2.py)", t_child_runpy_file)
+
+    def t_child_module():
+        # "python -m mod" goes through runpy.run_module in the child
+        r = subprocess.run([sys.executable, "-m", "json.tool"], input='{"a": 1}',
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print("child stderr:\n" + r.stderr)
+        assert r.returncode == 0 and '"a": 1' in r.stdout, (r.returncode, r.stdout, r.stderr[-300:])
+        return "rc=0, " + repr(r.stdout)
+    step("python child: python -m json.tool", t_child_module)
+
+    def t_main2():
+        path = sys.prefix + "/main2.py"
+        if not os.path.exists(path):
+            return "skipped (no " + path + ")"
+        r = subprocess.run(["python", path], capture_output=True, text=True)
+        print(r.stdout)
+        if r.stderr:
+            print("child stderr:\n" + r.stderr)     # the traceback, if any
+        assert r.returncode == 0, "rc=%d stderr=%r" % (r.returncode, r.stderr[-300:])
+        return "rc=0, stdout=" + repr(r.stdout)
+    step("python main2.py", t_main2)
+
+
+def test_kill():
+    """Popen.kill()/terminate() must really stop children (rc == -9).
+
+    Kept out of test_subprocess: the 'busy' cases need the forced stop, which
+    parks the child's thread (its memory is leaked)."""
+    section("kill")
+    import traceback, time, subprocess
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    def killed_rc(cmd, **kw):
+        """start, let it run ~0.3 s, kill, return (returncode, seconds to die)."""
+        p = subprocess.Popen(cmd, **kw)
+        time.sleep(0.3)
+        assert p.poll() is None, "child ended on its own (rc=%s)" % p.returncode
+        t0 = time.monotonic()
+        p.kill()
+        rc = p.wait(timeout=15)
+        return rc, time.monotonic() - t0
+
+    def t_sleep():
+        rc, dt = killed_rc("sleep 30", shell=True)
+        assert rc == -9 and dt < 3, (rc, dt)
+        return "rc=-9 after %.2fs" % dt
+    step("kill: shell 'sleep 30'", t_sleep)
+
+    def t_chain():
+        rc, dt = killed_rc("sleep 30; echo never", shell=True, stdout=subprocess.PIPE)
+        assert rc == -9 and dt < 3, (rc, dt)
+        return "rc=-9 after %.2fs, 'echo never' did not run" % dt
+    step("kill: shell list stops", t_chain)
+
+    def t_elf_print():
+        rc, dt = killed_rc(["spin", "print"], stdout=subprocess.DEVNULL)
+        assert rc == -9 and dt < 5, (rc, dt)
+        return "rc=-9 after %.2fs" % dt
+    step("kill: ELF endless output", t_elf_print)
+
+    def t_elf_read():
+        rc, dt = killed_rc(["spin", "read"], stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert rc == -9 and dt < 5, (rc, dt)
+        return "rc=-9 after %.2fs (was blocked in read)" % dt
+    step("kill: ELF blocked in stdin read", t_elf_read)
+
+    def t_elf_busy():
+        rc, dt = killed_rc(["spin", "busy"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        assert rc == -9 and dt < 8, (rc, dt)
+        return "rc=-9 after %.2fs (forced: thread parked)" % dt
+    step("kill: ELF compute loop (forced)", t_elf_busy)
+
+    def t_py_print():
+        rc, dt = killed_rc([sys.executable, "-c", "while True: print('x')"],
+                           stdout=subprocess.DEVNULL)
+        assert rc == -9 and dt < 5, (rc, dt)
+        return "rc=-9 after %.2fs" % dt
+    step("kill: python child endless output", t_py_print)
+
+    def t_py_busy():
+        rc, dt = killed_rc([sys.executable, "-c", "while True: pass"],
+                           stdout=subprocess.DEVNULL)
+        assert rc == -9 and dt < 10, (rc, dt)
+        return "rc=-9 after %.2fs (forced: thread parked)" % dt
+    step("kill: python child compute loop (forced)", t_py_busy)
+
+    def t_after():
+        # the system must still work after force-stopped children
+        r = subprocess.run(["echo", "alive"], capture_output=True, text=True)
+        assert r.stdout == "alive\n", r
+        return "still alive"
+    step("system alive after kills", t_after)
+
+
+def test_paths():
+    """sd:/ and usb:/ must behave like drives (wiipath.py): no 'sd:/sd:/x'."""
+    section("paths")
+    import traceback, os, pathlib, subprocess
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    def eq(got, want):
+        assert got == want, "got %r, want %r" % (got, want)
+        return repr(got)
+
+    step("wiipath module is installed",
+         lambda: eq(getattr(sys.modules.get("wiipath"), "__file__", None) is not None, True))
+    step("isabs('sd:/x') / isabs('sd:x')",
+         lambda: (eq(os.path.isabs("sd:/x"), True), eq(os.path.isabs("sd:x"), False))[0])
+    step("abspath('sd:/python/main2.py') unchanged",
+         lambda: eq(os.path.abspath("sd:/python/main2.py"), "sd:/python/main2.py"))
+    step("join('sd:/', 'sd:/python/x')",
+         lambda: eq(os.path.join("sd:/", "sd:/python/x"), "sd:/python/x"))
+    step("dirname/basename('sd:/python/main2.py')",
+         lambda: eq((os.path.dirname("sd:/python/main2.py"), os.path.basename("sd:/python/main2.py")),
+                    ("sd:/python", "main2.py")))
+    step("normpath('sd:/a/../../b')",
+         lambda: eq(os.path.normpath("sd:/a/../../b"), "sd:/b"))
+    step("relative path gets the cwd drive", lambda: eq(
+        os.path.abspath("x.py"), os.path.join(os.getcwd(), "x.py")))
+    step("pathlib: Path('sd:/python/x.py').is_absolute()",
+         lambda: eq(pathlib.Path("sd:/python/x.py").is_absolute(), True))
+    step("pathlib: absolute() / resolve() keep sd:/",
+         lambda: eq((str(pathlib.Path("sd:/python/x.py").absolute()),
+                     str(pathlib.Path("sd:/python/../python/x.py").resolve())),
+                    ("sd:/python/x.py", "sd:/python/x.py")))
+    step("open() through os.path.abspath",
+         lambda: eq(os.path.exists(os.path.abspath(sys.prefix + "/lib")), True))
+
+    def t_child():
+        # a sub-interpreter gets the same patches (sys._wii_patch_src)
+        r = subprocess.run([sys.executable, "-c",
+                            "import os, pathlib; "
+                            "print(os.path.abspath('sd:/python/x.py'), "
+                            "pathlib.Path('sd:/python/x.py').is_absolute())"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stderr[-300:])
+        return eq(r.stdout.strip(), "sd:/python/x.py True")
+    step("same in a python child (sub-interpreter)", t_child)
+
+
+def test_stress():
+    """Hostile children and a hostile main interpreter.  Everything here must be
+    CONTAINED: the parent keeps running and reports a sane result.  (Faults that
+    cannot be contained - CPU exceptions in a child thread - are in the separate
+    'DANGER' menu entries.)"""
+    section("stress")
+    import traceback, time, subprocess, threading, gc
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    PY = sys.executable
+    PIPE, DEVNULL = subprocess.PIPE, subprocess.DEVNULL
+
+    def run_py(code, timeout=None, **kw):
+        return subprocess.run([PY, "-c", code], capture_output=True, text=True,
+                              timeout=timeout, **kw)
+
+    def must_time_out(code, timeout, limit, **kw):
+        """A child that never ends: run(timeout=) must raise TimeoutExpired, kill
+        the child and return control within `limit` seconds."""
+        t0 = time.monotonic()
+        try:
+            run_py(code, timeout=timeout, **kw)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            raise AssertionError("no TimeoutExpired")
+        dt = time.monotonic() - t0
+        assert dt < limit, "took %.1fs" % dt
+        return "TimeoutExpired, child killed, back after %.1fs" % dt
+
+    # ---- children that never come back --------------------------------------
+    step("child: while True: pass + timeout",
+         lambda: must_time_out("while True: pass", 2, 10))
+    step("child: time.sleep(forever) + timeout",
+         lambda: must_time_out("import time; time.sleep(10**6)", 2, 10))
+    step("child: lock deadlock + timeout",
+         lambda: must_time_out(
+             "import threading; l = threading.Lock(); l.acquire(); l.acquire()", 2, 10))
+    step("child: endless output captured + timeout",
+         lambda: must_time_out("while True: print('x' * 500)", 2, 10))
+
+    def t_stdin_block():
+        p = subprocess.Popen([PY, "-c", "input()"], stdin=PIPE, stdout=DEVNULL,
+                             stderr=DEVNULL)
+        time.sleep(0.6)
+        assert p.poll() is None
+        t0 = time.monotonic()
+        p.kill()
+        rc = p.wait(timeout=10)
+        assert rc == -9, rc
+        return "killed while blocked in input(), %.2fs" % (time.monotonic() - t0)
+    step("child: blocked in input() + kill", t_stdin_block)
+
+    def t_thread_left():
+        code = ("import threading, time\n"
+                "threading.Thread(target=time.sleep, args=(10**6,)).start()\n"
+                "print('main done')")
+        t0 = time.monotonic()
+        try:
+            r = run_py(code, timeout=6)
+            how = "rc=%d, stdout=%r" % (r.returncode, r.stdout.strip())
+        except subprocess.TimeoutExpired:
+            how = "TimeoutExpired (thread kept the child alive), killed"
+        dt = time.monotonic() - t0
+        assert dt < 20, "took %.1fs" % dt
+        return "%s after %.1fs" % (how, dt)
+    step("child: leaves a non-daemon thread running", t_thread_left)
+
+    # ---- children that fail loudly ------------------------------------------
+    def t_memerr():
+        r = run_py("try:\n    bytearray(10**9)\nexcept (MemoryError, OverflowError) as e:\n"
+                   "    print(type(e).__name__)\n")
+        assert r.returncode == 0 and ("MemoryError" in r.stdout or "OverflowError" in r.stdout), r
+        return r.stdout.strip()
+    step("child: one huge allocation -> MemoryError caught", t_memerr)
+
+    def t_recursion():
+        r = run_py("def f(): f()\nf()")
+        assert r.returncode == 1 and "RecursionError" in r.stderr, (r.returncode, r.stderr[-200:])
+        return "rc=1, RecursionError reported"
+    step("child: endless recursion -> RecursionError", t_recursion)
+
+    def t_exc():
+        r = run_py("raise ValueError('boom')")
+        assert r.returncode == 1 and "ValueError: boom" in r.stderr
+        return "rc=1, traceback on stderr"
+    step("child: uncaught exception", t_exc)
+
+    def t_os_exit():
+        r = run_py("import os; os._exit(3)")
+        assert r.returncode == 3, r.returncode
+        return "os._exit(3) ended only the child (rc=3)"
+    step("child: os._exit() must not end the whole Wii", t_os_exit)
+
+    def t_os_abort():
+        r = run_py("import os; os.abort()")
+        assert r.returncode == 134, r.returncode
+        return "os.abort() ended only the child (rc=134)"
+    step("child: os.abort() must not end the whole Wii", t_os_abort)
+
+    def t_env_leak():
+        cwd0, env0 = os.getcwd(), dict(os.environ)
+        r = run_py("import os\nos.chdir('sd:/')\nos.environ['STRESS_LEAK'] = '1'\n"
+                   "os.environ.pop('HOME', None)\nprint(os.getcwd())")
+        assert r.returncode == 0, r.stderr[-200:]
+        assert os.getcwd() == cwd0, "cwd leaked: %r -> %r" % (cwd0, os.getcwd())
+        assert "STRESS_LEAK" not in os.environ, "environment leaked"
+        assert dict(os.environ) == env0, "environment changed"
+        return "child chdir/environ did not leak into the parent"
+    step("child: chdir / environ must not leak into the parent", t_env_leak)
+
+    # ---- many children --------------------------------------------------------
+    def t_parallel():
+        procs = [subprocess.Popen([PY, "-c", "import time; time.sleep(0.3); print(7)"],
+                                  stdout=PIPE, text=True) for _ in range(4)]
+        outs = [p.communicate(timeout=60)[0].strip() for p in procs]
+        assert outs == ["7"] * 4 and all(p.returncode == 0 for p in procs), outs
+        return "4 python children at the same time, all rc=0"
+    step("4 python children in parallel", t_parallel)
+
+    def t_nested():
+        path = sys.prefix + "/tmp/_stress_nest.py"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("import subprocess, sys\n"
+                    "d = int(sys.argv[1])\n"
+                    "if d == 0:\n"
+                    "    print('leaf'); sys.exit(0)\n"
+                    "r = subprocess.run([sys.executable, sys.argv[0], str(d - 1)],\n"
+                    "                   capture_output=True, text=True)\n"
+                    "print('L%d <- %s' % (d, r.stdout.strip()))\n"
+                    "sys.stderr.write(r.stderr)   # show why a grandchild failed\n"
+                    "sys.exit(r.returncode)\n")
+        r = subprocess.run([PY, path, "2"], capture_output=True, text=True, timeout=120)
+        os.remove(path)
+        assert r.returncode == 0 and r.stdout.strip() == "L2 <- L1 <- leaf", (r.returncode, r.stdout, r.stderr[-300:])
+        return r.stdout.strip()
+    step("a child starts a child that starts a child", t_nested)
+
+    def t_leak():
+        base = w.mem_free()["usable"]
+        for _ in range(20):
+            subprocess.run([PY, "-c", "pass"], capture_output=True)
+        gc.collect()
+        grown = base - w.mem_free()["usable"]
+        print("    memory used by 20 finished children: %.2f MB" % (grown / 1048576.0))
+        assert grown < 6 * 1048576, "%.1f MB not given back" % (grown / 1048576.0)
+        return "%.2f MB kept after 20 children" % (grown / 1048576.0)
+    step("20 children in a row: no memory leak", t_leak)
+
+    # ---- native (ELF) children --------------------------------------------------
+    def t_too_many():
+        procs, err = [], None
+        try:
+            for _ in range(24):
+                procs.append(subprocess.Popen(["spin", "read"], stdin=PIPE,
+                                              stdout=DEVNULL, stderr=DEVNULL))
+        except OSError as e:
+            err = e
+        n = len(procs)
+        for p in procs:
+            p.kill()
+        rcs = [p.wait(timeout=20) for p in procs]
+        # the program is started on the process's own thread, so the limit is
+        # normally reported as exit status 126 ("cannot execute"), not by Popen()
+        refused = [rc for rc in rcs if rc == 126]
+        assert err is not None or refused, "no limit hit with %d programs: %s" % (n, rcs)
+        assert all(rc in (-9, 126) for rc in rcs), rcs
+        return "limit hit (%s), %d of %d refused, all ended" % (
+            err if err is not None else "reported as rc=126", len(refused), n)
+    step("too many native programs -> clean OSError", t_too_many)
+
+    def t_elf_mem():
+        base = w.mem_free()["usable"]
+        r = subprocess.run(["stress", "mem"], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "allocated" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        back = base - w.mem_free()["usable"]
+        assert back < 2 * 1048576, "%.1f MB not freed" % (back / 1048576.0)
+        return r.stdout.strip()
+    step("native child allocates until malloc fails", t_elf_mem)
+
+    def t_elf_flood():
+        r = subprocess.run(["stress", "flood"], capture_output=True, timeout=120)
+        assert r.returncode == 0 and len(r.stdout) > 1000000, (r.returncode, len(r.stdout))
+        return "1 MB through the ring buffers: %d bytes" % len(r.stdout)
+    step("native child floods stdout (1 MB)", t_elf_flood)
+
+    # ---- the main interpreter itself ------------------------------------------
+    def t_main_recursion():
+        def f():
+            f()
+        try:
+            f()
+        except RecursionError:
+            pass
+        else:
+            raise AssertionError
+        x = []
+        for _ in range(100000):
+            x = [x]
+        try:
+            repr(x)
+        except RecursionError:
+            return "RecursionError for endless recursion and for repr() of a 100000-deep list"
+        raise AssertionError("repr did not raise")
+    step("main: RecursionError is caught", t_main_recursion)
+
+    def t_main_memory():
+        try:
+            bytes(10**9)
+        except (MemoryError, OverflowError) as e:
+            return type(e).__name__ + " caught, interpreter still fine"
+        raise AssertionError
+    step("main: huge allocation -> MemoryError caught", t_main_memory)
+
+    def t_main_misc():
+        results = []
+        for expr in ("1 / 0", "int('9' * 5000)", "[][1]", "{}['k']", "None + 1",
+                     "'x'.encode('nope')", "open('sd:/definitely/not/here')",
+                     "__import__('no_such_module_xyz')"):
+            try:
+                eval(expr)
+            except Exception as e:
+                results.append(type(e).__name__)
+            else:
+                raise AssertionError(expr)
+        try:
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            results.append("KeyboardInterrupt")
+        return ", ".join(results)
+    step("main: exceptions are caught", t_main_misc)
+
+    def t_main_threads():
+        errors = []
+        old = threading.excepthook
+        threading.excepthook = lambda a: errors.append(a.exc_type.__name__)
+        try:
+            def boom():
+                raise RuntimeError("in thread")
+            t = threading.Thread(target=boom)
+            t.start()
+            t.join()
+            for _ in range(60):                 # thread slots must be recycled
+                t = threading.Thread(target=lambda: None)
+                t.start()
+                t.join()
+            ts = [threading.Thread(target=time.sleep, args=(0.3,)) for _ in range(30)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            threading.excepthook = old
+        assert errors == ["RuntimeError"], errors
+        return "exception in a thread reported; 61 sequential + 30 parallel threads ok"
+    step("main: thread exception + many threads", t_main_threads)
+
+    def t_main_gc():
+        for _ in range(3):
+            objs = []
+            for _ in range(20000):
+                a, b = [], []
+                a.append(b)
+                b.append(a)
+                objs.append(a)
+            del objs
+            gc.collect()
+        return "60000 reference cycles collected"
+    step("main: reference cycles are collected", t_main_gc)
+
+    def t_alive():
+        r = subprocess.run(["echo", "alive"], capture_output=True, text=True)
+        assert r.stdout == "alive\n", r
+        m = w.mem_free()
+        return "still alive, usable memory %.1f MB" % (m["usable"] / 1048576.0)
+    step("everything still works afterwards", t_alive)
+
+
+def test_danger(kind):
+    """Faults that are NOT contained: a CPU exception in a child thread makes
+    libogc print its crash dump and stop the WHOLE console.  Run these on purpose
+    to see what happens.  The log shows the last step reached."""
+    section("DANGER " + kind)
+    import subprocess
+    PY = sys.executable
+    cases = {
+        "heap": ("python child uses ALL memory (until MemoryError, then keeps going)",
+                 [PY, "-c", "c = []\nwhile True: c.append(bytearray(1 << 20))"]),
+        "cstack": ("python child: C stack overflow (repr of a 300000-deep list, huge recursion limit)",
+                   [PY, "-c", "import sys\nsys.setrecursionlimit(10**8)\nx = []\n"
+                              "for _ in range(300000): x = [x]\nrepr(x)"]),
+        "ctypes": ("python child reads address 0 with ctypes",
+                   [PY, "-c", "import ctypes; print(ctypes.string_at(0))"]),
+        "segv": ("native child writes through a NULL pointer", ["stress", "segv"]),
+        "stack": ("native child: infinite recursion (stack overflow)", ["stress", "stack"]),
+        "illegal": ("native child jumps to an illegal instruction", ["stress", "illegal"]),
+    }
+    desc, cmd = cases[kind]
+    print("  " + desc)
+    print("  EXPECTED: crash dump / stop. If you read this after it, it was contained.")
+    w.log("DANGER %s: starting (last line reached before a crash)" % kind)
+    _sync_log()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        print("  returned: rc=%s" % r.returncode)
+        print("  stdout: " + repr(r.stdout[-200:]))
+        print("  stderr: " + repr(r.stderr[-300:]))
+        w.log("DANGER %s: SURVIVED rc=%s" % (kind, r.returncode))
+    except Exception as e:
+        print("  exception: %r" % (e,))
+        w.log("DANGER %s: exception %r" % (kind, e))
+
+
+def _danger(kind):
+    def f():
+        test_danger(kind)
+    f.__name__ = "danger_" + kind
+    return f
+
+
 def _print_results():
     print("")
     print("================================")
@@ -1778,8 +2431,22 @@ def _run_single(fn):
     print("================================")
     print("  " + fn.__name__)
     print("================================")
+    w.log("RUN " + fn.__name__)
     fn()
+    w.log("DONE " + fn.__name__)
     _print_results()
+
+
+_trace_on = False
+
+
+def toggle_trace():
+    """Log EVERY Python function call to python-trace.log (very slow)."""
+    global _trace_on
+    import _wii_proc
+    _trace_on = not _trace_on
+    _wii_proc.trace(_trace_on)
+    print("python call trace: " + ("ON (very slow, one SD write per call)" if _trace_on else "OFF"))
 
 
 def run_all_tests():
@@ -3065,6 +3732,17 @@ MENU = [
     ("curl (http)",   lambda: _run_single(test_curl_http)),
     ("threading",     lambda: _run_single(test_threading)),
     ("interpreters",  lambda: _run_single(test_interpreters)),
+    ("subprocess",    lambda: _run_single(test_subprocess)),
+    ("kill children", lambda: _run_single(test_kill)),
+    ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
+    ("stress (hostile children)", lambda: _run_single(test_stress)),
+    ("DANGER: py child eats all memory", lambda: _run_single(_danger("heap"))),
+    ("DANGER: py child C stack overflow", lambda: _run_single(_danger("cstack"))),
+    ("DANGER: py child ctypes NULL read", lambda: _run_single(_danger("ctypes"))),
+    ("DANGER: ELF child NULL write", lambda: _run_single(_danger("segv"))),
+    ("DANGER: ELF child stack overflow", lambda: _run_single(_danger("stack"))),
+    ("DANGER: ELF child illegal instruction", lambda: _run_single(_danger("illegal"))),
+    ("trace calls on/off", toggle_trace),
     ("write sd",      lambda: _run_single(test_write_sd)),
     ("write usb",     lambda: _run_single(test_write_usb)),
     ("terminal ctrl",  lambda: _run_single(test_terminal_ctrl)),

@@ -20,9 +20,20 @@
 #endif
 
 #ifdef WII_BUILD
+#include <ogc/lwp.h>              // LWP_SetThreadPriority, LWP_GetSelf
 // Pro-Thread-tstate-Slot freigeben (Definition in Python/pystate.c), aufgerufen
 // beim Thread-Ende, damit die LWP-Slot-Tabelle nicht volllaeuft.
 extern void _Py_wii_tss_release_current(void);
+
+// Priority of every Python thread (LWP scale: 127 = highest, 0 = lowest; the
+// KThread priority is 127 - lwp).  pthread_create() starts threads at the
+// LOWEST level (KThread 127 = LWP 0), and there is NO time slicing between
+// threads of equal priority: a thread that never blocks starves every other
+// thread at its level or below.  Child programs / sub-interpreter children run
+// at LWP 0 (see dlfcn/wii_spawn.c), so Python's own threads must be strictly
+// ABOVE that, or a `while True: pass` in a child freezes the whole system
+// (seen at LWP 64, 16 and 0 for the child - never strictly below the others).
+#define WII_PYTHON_THREAD_PRIO 64
 #endif
 
 
@@ -364,6 +375,10 @@ thread_run(void *boot_raw)
 {
     struct bootstate *boot = (struct bootstate *) boot_raw;
     PyThreadState *tstate = boot->tstate;
+
+#ifdef WII_BUILD
+    LWP_SetThreadPriority(LWP_GetSelf(), WII_PYTHON_THREAD_PRIO);
+#endif
 
     // Wait until the handle is marked as running
     PyEvent_Wait(&boot->handle_ready);

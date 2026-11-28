@@ -5600,10 +5600,278 @@ static PyTypeObject WiiStdinType = {
 
 /* --- Modul-Init (net-Thread + Netzwerk) exponiert bereits: net_init --- */
 
+/* ---------------------------------------------------------------------------
+ * Durable trace log (dlfcn/wii_log.c): every call appends one line to
+ * {sd,usb}:/python-trace.log and closes the file, so it survives a crash.
+ * ------------------------------------------------------------------------- */
+#include "../dlfcn/wii_log.h"
+
+static PyObject* wt_log(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *msg;
+    if (!PyArg_ParseTuple(args, "s:log", &msg))
+        return NULL;
+    wii_log("%s", msg);
+    return py_none();
+}
+
+static PyObject* wt_log_raw(PyObject *self, PyObject *args)
+{
+    (void)self;
+    Py_buffer buf;
+    if (!PyArg_ParseTuple(args, "s*:log_raw", &buf))
+        return NULL;
+    wii_log_raw((const char *)buf.buf, (size_t)buf.len);
+    PyBuffer_Release(&buf);
+    return py_none();
+}
+
+static PyObject* wt_log_path(PyObject *self, PyObject *args)
+{
+    (void)self;
+    if (!PyArg_ParseTuple(args, ":log_path"))
+        return NULL;
+    return PyUnicode_FromString(wii_log_path());
+}
+
+/* ---------------------------------------------------------------------------
+ * ELF program launcher (dlfcn/wii_spawn.c): run a PPC-ELF "program" (a shared
+ * object exporting main) on its own LWP thread with stdin/stdout/stderr
+ * redirected to in-memory ring buffers.  All calls are non-blocking; Python
+ * pumps the buffers (see Modules/_wii_proc.py).  Handles are small integers,
+ * never raw pointers, so a bad handle raises instead of causing a DSI.
+ * ------------------------------------------------------------------------- */
+#include "../dlfcn/wii_spawn.h"
+
+#define WT_MAX_ELF_PROCS 16
+static wii_proc *g_elf_procs[WT_MAX_ELF_PROCS];
+
+static wii_proc *wt_elf_get(int h)
+{
+    if (h < 0 || h >= WT_MAX_ELF_PROCS || g_elf_procs[h] == NULL) {
+        PyErr_SetString(PyExc_ValueError, "invalid ELF process handle");
+        return NULL;
+    }
+    return g_elf_procs[h];
+}
+
+static PyObject* wt_elf_start(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *path;
+    PyObject *argv_list;
+    if (!PyArg_ParseTuple(args, "sO:elf_start", &path, &argv_list))
+        return NULL;
+    PyObject *seq = PySequence_Fast(argv_list, "argv must be a sequence of str");
+    if (!seq) return NULL;
+    Py_ssize_t argc = PySequence_Fast_GET_SIZE(seq);
+    char **argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
+    if (!argv) { Py_DECREF(seq); return PyErr_NoMemory(); }
+    for (Py_ssize_t i = 0; i < argc; i++) {
+        const char *a = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(seq, i));
+        if (!a) { free(argv); Py_DECREF(seq); return NULL; }
+        argv[i] = (char *)a;     /* borrowed; wii_spawn_start copies */
+    }
+    int slot = -1;
+    for (int i = 0; i < WT_MAX_ELF_PROCS; i++)
+        if (!g_elf_procs[i]) { slot = i; break; }
+    if (slot < 0) {
+        free(argv); Py_DECREF(seq);
+        PyErr_SetString(PyExc_OSError, "too many running ELF programs");
+        return NULL;
+    }
+    char err[256] = "";
+    wii_proc *p = wii_spawn_start(path, (int)argc, argv, err, sizeof(err));
+    free(argv);
+    Py_DECREF(seq);
+    if (!p) {
+        PyErr_Format(PyExc_OSError, "cannot start %s: %s", path, err);
+        return NULL;
+    }
+    g_elf_procs[slot] = p;
+    return PyLong_FromLong(slot);
+}
+
+static PyObject* wt_elf_stdin_write(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h; Py_buffer buf;
+    if (!PyArg_ParseTuple(args, "iy*:elf_stdin_write", &h, &buf)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) { PyBuffer_Release(&buf); return NULL; }
+    long n = wii_spawn_stdin_write(p, buf.buf, (size_t)buf.len);
+    PyBuffer_Release(&buf);
+    return PyLong_FromLong(n);
+}
+
+static PyObject* wt_elf_stdin_close(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h;
+    if (!PyArg_ParseTuple(args, "i:elf_stdin_close", &h)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) return NULL;
+    wii_spawn_stdin_close(p);
+    return py_none();
+}
+
+static PyObject* wt_elf_read(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h, fd, n = 4096;
+    if (!PyArg_ParseTuple(args, "ii|i:elf_read", &h, &fd, &n)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) return NULL;
+    if (fd != 1 && fd != 2) {
+        PyErr_SetString(PyExc_ValueError, "fd must be 1 (stdout) or 2 (stderr)");
+        return NULL;
+    }
+    if (n < 1) n = 1;
+    if (n > 65536) n = 65536;
+    char *tmp = (char *)malloc((size_t)n);
+    if (!tmp) return PyErr_NoMemory();
+    long r = wii_spawn_read(p, fd, tmp, (size_t)n);
+    PyObject *res;
+    if (r < 0)      { Py_INCREF(Py_None); res = Py_None; }       /* EOF */
+    else            res = PyBytes_FromStringAndSize(tmp, (Py_ssize_t)r);  /* b"" = nothing yet */
+    free(tmp);
+    return res;
+}
+
+static PyObject* wt_elf_poll(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h, status = 0;
+    if (!PyArg_ParseTuple(args, "i:elf_poll", &h)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) return NULL;
+    if (!wii_spawn_poll(p, &status)) return py_none();
+    return PyLong_FromLong(status);
+}
+
+static PyObject* wt_elf_free(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h;
+    if (!PyArg_ParseTuple(args, "i:elf_free", &h)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) return NULL;
+    if (wii_spawn_free(p) != 0) {
+        PyErr_SetString(PyExc_OSError, "ELF program is still running");
+        return NULL;
+    }
+    g_elf_procs[h] = NULL;
+    return py_none();
+}
+
+static PyObject* wt_elf_kill(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int h, force = 0;
+    if (!PyArg_ParseTuple(args, "i|p:elf_kill", &h, &force)) return NULL;
+    wii_proc *p = wt_elf_get(h);
+    if (!p) return NULL;
+    return PyBool_FromLong(wii_spawn_kill(p, force));
+}
+
+/* End a sub-interpreter whose thread(s) had to be force-stopped (see
+ * Modules/wii_reclaim.h for the whole story).  Without this the parked thread
+ * keeps the interpreter's GIL, and Py_Finalize() later waits for that GIL
+ * forever, so the app would hang at the end.  Here every OS thread of the
+ * interpreter is parked, its GIL is released on the holder's behalf, and the
+ * interpreter is ended normally with Py_EndInterpreter(). */
+#include "wii_reclaim.h"
+
+static void wt_park_thread(unsigned long tid)
+{
+    /* A Python thread id is the KThread pointer (pthread_self); the LWP handle
+     * is its bitwise NOT (LWP_GetSelf).  Never park the calling thread. */
+    if (tid != 0 && tid != (unsigned long)(~(unsigned long)LWP_GetSelf()))
+        LWP_SuspendThread((lwp_t)~(unsigned long)tid);
+}
+
+static PyObject* wt_reclaim_interp(PyObject *self, PyObject *args)
+{
+    (void)self;
+    long long id;
+    if (!PyArg_ParseTuple(args, "L:reclaim_interp", &id)) return NULL;
+    PyInterpreterState *interp = _PyInterpreterState_LookUpID(id);
+    if (interp == NULL) {
+        PyErr_SetString(PyExc_ValueError, "no such interpreter");
+        return NULL;
+    }
+    int n = wii_reclaim_interp(interp, wt_park_thread);
+    if (n < 0) {
+        PyErr_Format(PyExc_RuntimeError,
+                     n == -1 ? "cannot end the calling thread's own interpreter"
+                             : "could not create a thread state to end the interpreter (%d)", n);
+        return NULL;
+    }
+    return PyLong_FromLong(n);
+}
+
+/* Thread helpers for killing a Python child that runs on its own LWP thread
+ * (a sub-interpreter cannot be interrupted from outside). */
+static PyObject* wt_lwp_self(PyObject *self, PyObject *args)
+{
+    (void)self;
+    if (!PyArg_ParseTuple(args, ":lwp_self")) return NULL;
+    return PyLong_FromUnsignedLong((unsigned long)LWP_GetSelf());
+}
+
+static PyObject* wt_lwp_set_priority(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int prio;
+    if (!PyArg_ParseTuple(args, "i:lwp_set_priority", &prio)) return NULL;
+    if (prio < 0 || prio > 127) {
+        PyErr_SetString(PyExc_ValueError, "priority must be 0..127 (higher number = higher priority)");
+        return NULL;
+    }
+    LWP_SetThreadPriority(LWP_GetSelf(), (u32)prio);     /* calling thread */
+    return py_none();
+}
+
+static PyObject* wt_lwp_suspend(PyObject *self, PyObject *args)
+{
+    (void)self;
+    unsigned long id;
+    if (!PyArg_ParseTuple(args, "k:lwp_suspend", &id)) return NULL;
+    if (id == (unsigned long)LWP_GetSelf()) {
+        PyErr_SetString(PyExc_ValueError, "refusing to suspend the calling thread");
+        return NULL;
+    }
+    return PyLong_FromLong((long)LWP_SuspendThread((lwp_t)id));
+}
+
 static PyMethodDef wiitools_methods[] = {
     {"c_run", c_run, METH_VARARGS,
      "c_run(func_addr, *args) -> int : call C function at func_addr with up to "
      "8 int/pointer args (PPC EABI r3..r10); float/struct args unsupported"},
+    {"log", wt_log, METH_VARARGS,
+     "log(msg) : append one timestamped line to {sd,usb}:/python-trace.log and close the file (crash-safe; the last line shows where a crash happened)"},
+    {"log_raw", wt_log_raw, METH_VARARGS,
+     "log_raw(text_or_bytes) : append as-is (no timestamp, no newline added) to the durable trace log"},
+    {"log_path", wt_log_path, METH_VARARGS, "log_path() -> str : path of the trace log in use ('' until the first successful write)"},
+    {"elf_start", wt_elf_start, METH_VARARGS,
+     "elf_start(path, argv) -> handle : load a PPC-ELF program (.so exporting main) and run main(argc, argv) on its own thread with redirected stdio"},
+    {"elf_stdin_write", wt_elf_stdin_write, METH_VARARGS,
+     "elf_stdin_write(handle, data) -> int : non-blocking stdin feed; returns bytes accepted (0 = buffer full), -1 if the program closed stdin"},
+    {"elf_stdin_close", wt_elf_stdin_close, METH_VARARGS, "elf_stdin_close(handle) : signal EOF on the program's stdin"},
+    {"elf_read", wt_elf_read, METH_VARARGS,
+     "elf_read(handle, fd, n=4096) -> bytes | None : non-blocking read of stdout (fd=1) / stderr (fd=2); b'' = nothing yet, None = end of stream"},
+    {"elf_kill", wt_elf_kill, METH_VARARGS,
+     "elf_kill(handle, force=False) -> bool : kill a running ELF program. force=False: it ends at its next stdin/stdout/stderr access (also when blocked in I/O); force=True also parks its thread (compute loop; resources leaked). True once it is finished/stopped"},
+    {"reclaim_interp", wt_reclaim_interp, METH_VARARGS,
+     "reclaim_interp(interp_id) -> int : end a sub-interpreter whose thread(s) must be force-stopped: parks all its OS threads, releases its GIL on the (parked) holder's behalf and finalizes it with Py_EndInterpreter(), so nothing is left for Py_Finalize() to hang on. Returns the number of threads parked"},
+    {"lwp_self", wt_lwp_self, METH_VARARGS, "lwp_self() -> int : handle of the calling LWP thread (same id as in python-trace.log 'T...')"},
+    {"lwp_set_priority", wt_lwp_set_priority, METH_VARARGS,
+     "lwp_set_priority(prio) : set the priority (0..127, HIGHER number = higher priority, no time slicing across priorities) of the CALLING thread; used to run a sub-interpreter child below the main thread so a compute loop cannot starve the system"},
+    {"lwp_suspend", wt_lwp_suspend, METH_VARARGS,
+     "lwp_suspend(id) -> int : LWP_SuspendThread() - parks that thread forever (last resort to stop a runaway sub-interpreter thread; may leave locks held)"},
+    {"elf_poll", wt_elf_poll, METH_VARARGS, "elf_poll(handle) -> int | None : exit status once main() returned, else None"},
+    {"elf_free", wt_elf_free, METH_VARARGS, "elf_free(handle) : join the thread and release the program (OSError if still running)"},
     {"fatInitDefault", fatinit, METH_VARARGS, "Mount SD card and USB"},
     {"VIDEO_WaitVSync", video_waitvsync, METH_VARARGS, "Wait one video frame"},
 	{ "usleep", usleep2, METH_VARARGS, "usleep"},

@@ -87,6 +87,32 @@ CPYTHON_BUILD := $(MAKEFILE_DIR)../libs
 LIBS := -lpython3.15 -lwiidl -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ltfpsacrypto -lz -lgdbm_compat -lgdbm -llzma -lbz2 -luuid -lfat -lwiiuse -lbte -lwiikeyboard -lbitmap -logc -lm
 LDFLAGS    += -L$(DEVKITPRO)/portlibs/ppc/lib
 
+# Unique id of this link: baked into the .dol as the absolute symbol
+# wii_build_id_sym (its ADDRESS is the id) and stamped into symbols.map by
+# Tools/wii/sign_symbols.py.  The loader refuses a map with another id.
+WII_BUILD_ID := $(shell date +%s%N | md5sum | cut -c1-8)
+LDFLAGS += -Wl,--defsym,wii_build_id_sym=0x$(WII_BUILD_ID)
+
+# Auto-keep every libc/libm/libogc/libpython symbol that the loadable modules
+# (wii-folder/python/lib/*.so) and ELF programs (wii-folder/python/bin/*) need
+# at runtime.  --gc-sections would otherwise drop them (e.g. getchar) and the
+# dlopen loader would fail with "unresolved symbol".  Build the .so/bin files
+# first (make so-modules); a dol built before that simply keeps fewer symbols.
+# See Tools/wii/need_symbols.py.
+ifeq ($(LIBOGC),2)
+WII_NEED_OGCLIB := $(DEVKITPRO)/libogc2/wii/lib/libogc.a
+WII_NEED_PYLIB  := $(MAKEFILE_DIR)../libs2/libpython3.15.a
+else
+WII_NEED_OGCLIB := $(DEVKITPRO)/libogc/lib/wii/libogc.a
+WII_NEED_PYLIB  := $(MAKEFILE_DIR)../libs/libpython3.15.a
+endif
+WII_NEED_FILES := $(wildcard $(MAKEFILE_DIR)../wii-folder/python/lib/*.so $(MAKEFILE_DIR)../wii-folder/python/bin/*)
+WII_NEED_SYMS  := $(shell python3 $(MAKEFILE_DIR)../Tools/wii/need_symbols.py \
+    $(DEVKITPPC)/bin/powerpc-eabi-nm \
+    $(DEVKITPPC)/powerpc-eabi/lib/libc.a,$(DEVKITPPC)/powerpc-eabi/lib/libm.a,$(WII_NEED_OGCLIB),$(WII_NEED_PYLIB) \
+    $(WII_NEED_FILES))
+LDFLAGS += $(foreach s,$(WII_NEED_SYMS),-Wl,-u,$(s))
+
 
 include $(DEVKITPPC)/wii_rules
 
@@ -143,8 +169,8 @@ $(PYMOD_SO): $(PYMOD_SRC)
 	@echo "gebaut: $@"
 
 $(SYMBOL_MAP): $(OUTPUT).elf
-	$(PPCPREFIX)-nm --defined-only $(OUTPUT).elf > $@
-	@echo "erzeugt: $@ ($$(wc -l <$@) Symbole)"
+	python3 $(MAKEFILE_DIR)../Tools/wii/sign_symbols.py $(PPCPREFIX)-nm $(OUTPUT).elf $@
+	@echo "erzeugt (signiert): $@ ($$(wc -l <$@) Zeilen)"
 
 # Kopiert spam.so -> python/lib/ (importierbar) + symbols.map -> python/
 # (neues Layout). WII_SD_SYNC ist der SD-Root (enthaelt python/).

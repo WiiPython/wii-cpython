@@ -63,7 +63,14 @@ _Py_EnterRecursiveCallUnchecked(PyThreadState *tstate)
     }
 }
 
-#if defined(__s390x__)
+#if defined(WII_BUILD)
+   /* The Wii main thread runs on libogc's s_mainStack, only 128 KB.  With the
+    * 4 MB default below, deep C recursion (repr() of a deeply nested list, ...)
+    * overflowed the real stack before CPython raised RecursionError and froze
+    * the console.  Stay safely below the real size (the guess is taken from the
+    * current stack pointer, which is already a little below the top). */
+#  define Py_C_STACK_SIZE 96000
+#elif defined(__s390x__)
 #  define Py_C_STACK_SIZE 320000
 #elif defined(_WIN32)
    // Don't define Py_C_STACK_SIZE, ask the O/S

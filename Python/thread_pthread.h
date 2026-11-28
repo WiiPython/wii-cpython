@@ -36,7 +36,21 @@
 
 /* The POSIX spec requires that use of pthread_attr_setstacksize
    be conditional on _POSIX_THREAD_ATTR_STACKSIZE being defined. */
+#if defined(WII_BUILD) && !defined(_POSIX_THREAD_ATTR_STACKSIZE)
+/* newlib/libsysbase for the Wii does not define this feature macro although
+ * pthread_attr_setstacksize() exists (libsysbase pthread.o) and libogc honours
+ * the size.  Without it, all of the stack-size code below is compiled out and
+ * every thread silently runs on libogc's default of 64 KB. */
+#define _POSIX_THREAD_ATTR_STACKSIZE 200809L
+#endif
 #ifdef _POSIX_THREAD_ATTR_STACKSIZE
+#if defined(WII_BUILD) && !defined(THREAD_STACK_SIZE)
+/* libogc gives pthreads only 64 KB when no size is requested, less than the
+ * C stack CPython assumes (Py_C_STACK_SIZE in ceval.c): deep C recursion in a
+ * thread (sub-interpreter child) then overflowed instead of raising
+ * RecursionError.  Ask for 128 KB explicitly. */
+#define THREAD_STACK_SIZE       0x20000
+#endif
 #ifndef THREAD_STACK_SIZE
 #define THREAD_STACK_SIZE       0       /* use default stack size */
 #endif
@@ -54,7 +68,7 @@
  */
 #if defined(__FreeBSD__) && defined(THREAD_STACK_SIZE) && THREAD_STACK_SIZE == 0
 #undef  THREAD_STACK_SIZE
-#define THREAD_STACK_SIZE       0x400000
+#define THREAD_STACK_SIZE       0x200000
 #endif
 #if defined(_AIX) && defined(THREAD_STACK_SIZE) && THREAD_STACK_SIZE == 0
 #undef  THREAD_STACK_SIZE
@@ -217,9 +231,61 @@ PyThread__init_thread(void)
 
    PyThread_start_new_thread() uses "void func(void *)" type, whereas
    pthread_create() requires a void* return value. */
+#ifdef WII_BUILD
+/* Wii/libogc: pthread_detach() is a stub that returns ENOSYS (libsysbase calls the
+ * weak hook __syscall_thread_detach, which libogc does not provide), so a thread
+ * nobody joins keeps its whole stack for ever.  Track every thread here; a thread
+ * that was detached (or started with PyThread_start_new_thread) is joined - which
+ * frees it - by wii_thr_reap() once its function has returned.  Threads that never
+ * return are never joined, so they cannot block the reaper. */
+typedef struct wii_thr {
+    struct wii_thr *next;
+    pthread_t th;
+    volatile int done;       /* func() has returned: the thread is exiting      */
+    volatile int detached;   /* nobody will call PyThread_join_thread() for it */
+} wii_thr;
+
+static wii_thr *wii_thr_list;          /* only threads whose th is valid        */
+static PyMutex wii_thr_mutex;
+
+static wii_thr *
+wii_thr_find_locked(pthread_t th)
+{
+    wii_thr *n;
+    for (n = wii_thr_list; n != NULL; n = n->next)
+        if (n->th == th)
+            return n;
+    return NULL;
+}
+
+static void
+wii_thr_reap(void)
+{
+    for (;;) {
+        wii_thr *victim = NULL, **pp;
+        PyMutex_Lock(&wii_thr_mutex);
+        for (pp = &wii_thr_list; *pp != NULL; pp = &(*pp)->next) {
+            if ((*pp)->detached && (*pp)->done) {
+                victim = *pp;
+                *pp = victim->next;
+                break;
+            }
+        }
+        PyMutex_Unlock(&wii_thr_mutex);
+        if (victim == NULL)
+            return;
+        pthread_join(victim->th, NULL);       /* frees the thread's stack */
+        PyMem_RawFree(victim);
+    }
+}
+#endif
+
 typedef struct {
     void (*func) (void *);
     void *arg;
+#ifdef WII_BUILD
+    wii_thr *node;
+#endif
 } pythread_callback;
 
 static void *
@@ -229,9 +295,15 @@ pythread_wrapper(void *arg)
     pythread_callback *callback = arg;
     void (*func)(void *) = callback->func;
     void *func_arg = callback->arg;
+#ifdef WII_BUILD
+    wii_thr *node = callback->node;
+#endif
     PyMem_RawFree(arg);
 
     func(func_arg);
+#ifdef WII_BUILD
+    node->done = 1;
+#endif
     return NULL;
 }
 
@@ -269,14 +341,27 @@ do_start_joinable_thread(void (*func)(void *), void *arg, pthread_t* out_id)
     pthread_attr_setscope(&attrs, PTHREAD_SCOPE_SYSTEM);
 #endif
 
+#ifdef WII_BUILD
+    wii_thr_reap();       /* give back the stacks of finished detached threads */
+    wii_thr *node = PyMem_RawCalloc(1, sizeof(wii_thr));
+    if (node == NULL) {
+      return -1;
+    }
+#endif
     pythread_callback *callback = PyMem_RawMalloc(sizeof(pythread_callback));
 
     if (callback == NULL) {
+#ifdef WII_BUILD
+      PyMem_RawFree(node);
+#endif
       return -1;
     }
 
     callback->func = func;
     callback->arg = arg;
+#ifdef WII_BUILD
+    callback->node = node;
+#endif
 
     status = pthread_create(&th,
 #if defined(THREAD_STACK_SIZE) || defined(PTHREAD_SYSTEM_SCHED_SUPPORTED)
@@ -292,8 +377,18 @@ do_start_joinable_thread(void (*func)(void *), void *arg, pthread_t* out_id)
 
     if (status != 0) {
         PyMem_RawFree(callback);
+#ifdef WII_BUILD
+        PyMem_RawFree(node);
+#endif
         return -1;
     }
+#ifdef WII_BUILD
+    node->th = th;
+    PyMutex_Lock(&wii_thr_mutex);
+    node->next = wii_thr_list;
+    wii_thr_list = node;
+    PyMutex_Unlock(&wii_thr_mutex);
+#endif
     *out_id = th;
     return 0;
 }
@@ -342,17 +437,49 @@ PyThread_start_new_thread(void (*func)(void *), void *arg)
     if (do_start_joinable_thread(func, arg, &th)) {
         return PYTHREAD_INVALID_THREAD_ID;
     }
+#ifdef WII_BUILD
+    PyThread_detach_thread((PyThread_handle_t) th);
+#else
     pthread_detach(th);
+#endif
     return (unsigned long) _pthread_t_to_ident(th);;
 }
 
 int
 PyThread_join_thread(PyThread_handle_t th) {
+#ifdef WII_BUILD
+    /* it is joined here: take it off the reaper's list first */
+    PyMutex_Lock(&wii_thr_mutex);
+    wii_thr *n = wii_thr_find_locked((pthread_t) th);
+    if (n != NULL) {
+        wii_thr **pp = &wii_thr_list;
+        while (*pp != n)
+            pp = &(*pp)->next;
+        *pp = n->next;
+    }
+    PyMutex_Unlock(&wii_thr_mutex);
+    int rc = pthread_join((pthread_t) th, NULL);
+    PyMem_RawFree(n);
+    return rc;
+#else
     return pthread_join((pthread_t) th, NULL);
+#endif
 }
 
 int
 PyThread_detach_thread(PyThread_handle_t th) {
+#ifdef WII_BUILD
+    /* pthread_detach() does nothing here: hand the thread to the reaper */
+    PyMutex_Lock(&wii_thr_mutex);
+    wii_thr *n = wii_thr_find_locked((pthread_t) th);
+    if (n != NULL)
+        n->detached = 1;
+    PyMutex_Unlock(&wii_thr_mutex);
+    if (n != NULL) {
+        wii_thr_reap();
+        return 0;
+    }
+#endif
     return pthread_detach((pthread_t) th);
 }
 

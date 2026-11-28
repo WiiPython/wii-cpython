@@ -59,6 +59,11 @@ void wii_dl_set_resolver(wii_dl_resolver_t resolver);
  * Gibt die Anzahl geladener Symbole zurueck, oder -1 bei Fehler. */
 long wii_dl_load_symbol_map(const char *path);
 
+/* Registers an override for an external symbol name: modules loaded afterwards
+ * resolve 'name' to 'addr' instead of the main program's symbol (used to
+ * redirect exit()/abort() of spawned programs). Returns 0, or -1 if full. */
+int wii_dl_set_override(const char *name, void *addr);
+
 /* Laedt ein PPC-ELF-Shared-Object von 'path' (SD/FAT), fuehrt Relocations
  * und Init-Funktionen aus und gibt ein Handle zurueck (NULL bei Fehler,
  * Details via wii_dlerror()). */

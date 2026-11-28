@@ -2394,3 +2394,9 @@ class Popen:
             """Kill the process with SIGKILL
             """
             self.send_signal(signal.SIGKILL)
+
+
+if sys.platform == "wii":
+    # No fork()/exec() on the Wii: Popen is emulated in-process by _wii_proc
+    # (sub-interpreters for "python", built-in shell/commands, <prefix>/bin).
+    from _wii_proc import Popen  # noqa: F811

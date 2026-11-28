@@ -13,6 +13,7 @@
  */
 
 #include "wii_dlfcn.h"
+#include "wii_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,8 +98,33 @@ const char *wii_dlerror(void) {
     return g_errbuf;
 }
 
+/* Per-name overrides, consulted before the export table / symbol map.
+ * Used by wii_spawn.c so exit()/abort() of a loaded *program* end only its own
+ * thread instead of the whole Wii application. */
+#define WII_MAX_OVERRIDES 8
+static struct { const char *name; void *addr; } g_overrides[WII_MAX_OVERRIDES];
+static size_t g_noverrides = 0;
+
+int wii_dl_set_override(const char *name, void *addr) {
+    for (size_t i = 0; i < g_noverrides; i++) {
+        if (strcmp(g_overrides[i].name, name) == 0) {
+            g_overrides[i].addr = addr;
+            return 0;
+        }
+    }
+    if (g_noverrides >= WII_MAX_OVERRIDES) return -1;
+    g_overrides[g_noverrides].name = name;
+    g_overrides[g_noverrides].addr = addr;
+    g_noverrides++;
+    return 0;
+}
+
 /* Loest ein externes (im Modul undefiniertes) Symbol im Hauptprogramm auf. */
 static void *resolve_extern(const char *name) {
+    for (size_t i = 0; i < g_noverrides; i++) {
+        if (strcmp(g_overrides[i].name, name) == 0)
+            return g_overrides[i].addr;
+    }
     for (size_t i = 0; i < g_nexports; i++) {
         if (strcmp(g_exports[i].name, name) == 0)
             return g_exports[i].addr;
@@ -124,10 +150,93 @@ static void *symbol_map_resolver(const char *name) {
     return NULL;
 }
 
+#if defined(WII_BUILD) || defined(__wii__)
+/* Build id of THIS program: absolute symbol defined at link time by
+ * wiitest/Makefile (-Wl,--defsym,wii_build_id_sym=0x<id>); the address IS the
+ * id.  Weak so a link without it still works (id reads as 0 -> map refused). */
+extern char wii_build_id_sym __attribute__((weak));
+
+static uint32_t sym_crc32(const uint8_t *p, size_t n) {
+    static uint32_t table[256];
+    static int have = 0;
+    if (!have) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        have = 1;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    while (n--) crc = table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+/* Verify "# WIISYM1 build=<hex8> crc=<hex8> lines=<n>" header + CRC32 of the
+ * rest + build id.  Returns 0 if valid, else fills msg. */
+static int verify_map_signature(const char *buf, size_t sz, char *msg, size_t msglen) {
+    static const char magic[] = "# WIISYM1 ";
+    const char *nl;
+    unsigned long map_build = 0, map_crc = 0;
+    char hdr[96];
+    size_t hl;
+
+    if (sz < sizeof(magic) || memcmp(buf, magic, sizeof(magic) - 1) != 0) {
+        snprintf(msg, msglen, "symbols.map is UNSIGNED (no '# WIISYM1' header) - it is from an old build; copy the new wiitest/symbols.map");
+        return -1;
+    }
+    nl = memchr(buf, '\n', sz);
+    if (!nl) { snprintf(msg, msglen, "symbols.map header is truncated"); return -1; }
+    hl = (size_t)(nl - buf);
+    if (hl >= sizeof(hdr)) hl = sizeof(hdr) - 1;
+    memcpy(hdr, buf, hl);
+    hdr[hl] = '\0';
+    if (sscanf(hdr, "# WIISYM1 build=%8lx crc=%8lx", &map_build, &map_crc) != 2) {
+        snprintf(msg, msglen, "symbols.map header is malformed: %s", hdr);
+        return -1;
+    }
+    {
+        uint32_t crc = sym_crc32((const uint8_t *)nl + 1, sz - hl - 1);
+        if (crc != (uint32_t)map_crc) {
+            snprintf(msg, msglen, "symbols.map is CORRUPT (crc %08lx in header, %08lx computed) - truncated or edited file, copy it again",
+                     map_crc, (unsigned long)crc);
+            return -1;
+        }
+    }
+    {
+        uint32_t mine = (uint32_t)(uintptr_t)&wii_build_id_sym;
+        if (mine == 0) {
+            snprintf(msg, msglen, "this program has no build id (wii_build_id_sym) - link wiitest with the updated Makefile");
+            return -1;
+        }
+        if ((uint32_t)map_build != mine) {
+            snprintf(msg, msglen, "symbols.map belongs to ANOTHER build (map build=%08lx, this program=%08lx) - copy the matching wiitest/symbols.map",
+                     map_build, (unsigned long)mine);
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
 long wii_dl_load_symbol_map(const char *path) {
     size_t sz = 0;
     char *buf = (char *)read_file(path, &sz);
     if (!buf) return -1;   /* Fehlermeldung via read_file gesetzt */
+
+#if defined(WII_BUILD) || defined(__wii__)
+    /* Signed + compatible?  Checked on the pristine buffer, before parsing. */
+    {
+        char msg[256];
+        if (verify_map_signature(buf, sz, msg, sizeof(msg)) != 0) {
+            wii_log("wii_dl: %s", msg);
+            set_error(msg, NULL);
+            free(buf);
+            return -1;
+        }
+    }
+#endif
 
     /* Erst Zeilen zaehlen, um die Tabelle einmal zu allozieren. */
     size_t lines = 0;
@@ -178,6 +287,38 @@ long wii_dl_load_symbol_map(const char *path) {
         }
         p = nl ? nl + 1 : end;
     }
+
+#if defined(WII_BUILD) || defined(__wii__)
+    /* Refuse a symbols.map that belongs to a DIFFERENT build of the main
+     * program.  Every rebuild of the .dol shifts addresses; a stale map makes
+     * loaded modules jump into the middle of other functions (or into data)
+     * and crash far away from the cause.  Anchor check: the addresses the map
+     * gives for our own loader functions must equal their real addresses. */
+    {
+        static const struct { const char *name; void *real; } anchors[] = {
+            { "wii_dlopen",  (void *)wii_dlopen  },
+            { "wii_dlsym",   (void *)wii_dlsym   },
+            { "wii_dlclose", (void *)wii_dlclose },
+        };
+        for (size_t a = 0; a < sizeof(anchors) / sizeof(anchors[0]); a++) {
+            for (size_t i = 0; i < n; i++) {
+                if (strcmp(tab[i].name, anchors[a].name) != 0) continue;
+                if (tab[i].addr != anchors[a].real) {
+                    char msg[200];
+                    snprintf(msg, sizeof(msg),
+                             "symbols.map is from another build: %s is %p in the map but %p in this program - copy the matching wiitest/symbols.map",
+                             anchors[a].name, tab[i].addr, anchors[a].real);
+                    wii_log("wii_dl: %s", msg);
+                    set_error(msg, NULL);
+                    free(tab);
+                    free(buf);
+                    return -1;
+                }
+                break;
+            }
+        }
+    }
+#endif
 
     /* Alte Map ersetzen. */
     if (g_map_buf) free(g_map_buf);
