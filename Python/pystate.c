@@ -146,6 +146,70 @@ _Py_wii_tss_release_current(void)
     }
 }
 
+#ifdef WII_FORK_PRIV
+// ---------------------------------------------------------------------------
+// fork() (dlfcn/wii_fork.c): the child runs on a NEW LWP thread that continues
+// inside fork() on a copy of the parent's stack.  Everything above is private
+// memory, so the child has a copy of this table, but it names the PARENT's LWP:
+// the forking thread's slot is handed to the child's thread and the slots of all
+// other threads (which do not exist in the child) are dropped.
+// ---------------------------------------------------------------------------
+extern void wii_fork_set_hooks(void (*)(void), void (*)(void), void (*)(void));
+extern void _PyThread_wii_after_fork(void);
+extern long wii_proc_stack_delta(void);
+
+static lwp_t wii_fork_parent_lwp;       // private: written before the copy is made
+
+static void
+wii_fork_prepare(void)
+{
+    wii_fork_parent_lwp = LWP_GetSelf();
+}
+
+static void
+wii_fork_child(void)
+{
+    lwp_t self = LWP_GetSelf();
+    for (int i = 0; i < WII_TSS_MAX; i++) {
+        wii_tss_slot *s = &wii_tss_slots[i];
+        if (!s->in_use) {
+            continue;
+        }
+        if (s->thread == wii_fork_parent_lwp) {
+            s->thread = self;
+            if (s->tstate != NULL) {
+                _PyThreadStateImpl *impl = (_PyThreadStateImpl *)s->tstate;
+                long d = wii_proc_stack_delta();
+                s->tstate->thread_id = PyThread_get_thread_ident();
+                /* The child runs on a copy of the stack at another address; these limits
+                 * are stack addresses stored in the heap, so the copy did not move them. */
+                if (d != 0) {
+                    if (impl->c_stack_top) impl->c_stack_top += d;
+                    if (impl->c_stack_soft_limit) impl->c_stack_soft_limit += d;
+                    if (impl->c_stack_hard_limit) impl->c_stack_hard_limit += d;
+                    if (impl->c_stack_init_base) impl->c_stack_init_base += d;
+                    if (impl->c_stack_init_top) impl->c_stack_init_top += d;
+                }
+            }
+        }
+        else {
+            s->tstate = NULL;
+            s->gilstate = NULL;
+            s->interp = NULL;
+            s->thread = LWP_THREAD_NULL;
+            s->in_use = 0;
+        }
+    }
+    _PyThread_wii_after_fork();
+}
+
+void
+_Py_wii_fork_install(void)
+{
+    wii_fork_set_hooks(wii_fork_prepare, wii_fork_child, NULL);
+}
+#endif  // WII_FORK_PRIV
+
 // interp des aktuellen Threads (fuer den _PyInterpreterState_GET Header-Inline)
 PyInterpreterState *
 _Py_wii_current_interp(void)

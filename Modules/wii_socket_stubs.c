@@ -303,7 +303,12 @@ int getaddrinfo(const char *node, const char *service,
         int passive = hints && (hints->ai_flags & AI_PASSIVE);
         addr.s_addr = passive ? 0 /* INADDR_ANY */ : htonl(0x7f000001) /* 127.0.0.1 */;
     } else if (!inet_aton(node, &addr)) {
-        struct hostent *h = net_gethostbyname(node);
+        /* IOS reads the name through a physical address: with a private heap (forked
+         * processes) `node` may be a private pointer, so hand over a stack copy. */
+        char name_copy[256];
+        strncpy(name_copy, node, sizeof name_copy - 1);
+        name_copy[sizeof name_copy - 1] = '\0';
+        struct hostent *h = net_gethostbyname(name_copy);
         if (!h || !h->h_addr_list || !h->h_addr_list[0]) {
             h_errno = HOST_NOT_FOUND;
             return EAI_NONAME;

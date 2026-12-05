@@ -86,6 +86,22 @@ WII_INCLUDE_DIRS := \
 	-I$(DEVKITPRO)/portlibs/ppc/include
 CFLAGS_WII := -Os -Wall $(WII_DEFINES) $(WII_INCLUDE_DIRS)
 CPPFLAGS_WII := $(WII_DEFINES) $(WII_INCLUDE_DIRS)
+
+# Emulated processes with a real os.fork() (dlfcn/wii_fork.c, FORK_LD in wiitest/Makefile):
+# libpython's data/bss/heap are private per process, so libpython must not use the
+# small-data areas (r13/r2 addressing cannot reach the private window) and its raw
+# allocator and read()/write() are redirected (Modules/wii_pmalloc.c).
+# Needs libogc with tuxedo: for libogc2 this stays off.  `make WII_FORK=0` turns it off.
+WII_FORK ?= 1
+ifeq ($(LIBOGC),2)
+  WII_FORK := 0
+endif
+export WII_FORK
+ifeq ($(WII_FORK),1)
+  WII_FORK_CFLAGS := -msdata=none -DWII_FORK_PRIV
+else
+  WII_FORK_CFLAGS :=
+endif
 MACHDEP=		wii
 prefix=			/usr/local
 exec_prefix=		${prefix}
@@ -255,19 +271,25 @@ glibc: $(GLIBC_LIB)
 # stdio) lives in the same library as the loader it builds on.
 GLIBC_SPAWN_OBJ := $(GLIBC_OUT)/wii_spawn.o
 GLIBC_LOG_OBJ   := $(GLIBC_OUT)/wii_log.o
+GLIBC_MMU_OBJ   := $(GLIBC_OUT)/wii_mmu.o
+GLIBC_FORK_OBJ  := $(GLIBC_OUT)/wii_fork.o
 
 $(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h \
               $(GLIBC_DIR)/wii_spawn.c $(GLIBC_DIR)/wii_spawn.h \
+              $(GLIBC_DIR)/wii_mmu.c $(GLIBC_DIR)/wii_mmu.h \
+              $(GLIBC_DIR)/wii_fork.c $(GLIBC_DIR)/wii_fork.h \
               $(GLIBC_DIR)/wii_log.c $(GLIBC_DIR)/wii_log.h
 	@mkdir -p "$(GLIBC_OUT)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_dlfcn.c" -o "$(GLIBC_OBJ)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -ffixed-r14 -c "$(GLIBC_DIR)/wii_spawn.c" -o "$(GLIBC_SPAWN_OBJ)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_log.c" -o "$(GLIBC_LOG_OBJ)"
+	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_mmu.c" -o "$(GLIBC_MMU_OBJ)"
+	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_fork.c" -o "$(GLIBC_FORK_OBJ)"
 	@rm -f "$(GLIBC_LIB)"
-	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)"
+	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)"
 
 glibc-clean:
-	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_LIB)"
+	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)" "$(GLIBC_LIB)"
 
 # .a-Dateien der jeweils ANDEREN libogc-Variante duerfen nicht nach $(LIB_DIR)
 # kopiert werden (gleiche Dateinamen!) -> beim Einsammeln ausschliessen.
@@ -369,7 +391,8 @@ libpython: configure frozen-modules ssl curl $(BUILD_DIR)/Modules/wiitoolsmodule
 	@# on every run, making it newer than MODOBJS and forcing unnecessary rebuilds.
 	@if ! cmp -s "$(srcdir)/Modules/Setup.local" "$(BUILD_DIR)/Modules/Setup.local" \
 	        2>/dev/null \
-	    || [ ! -f "$(BUILD_DIR)/Modules/config.c" ]; then \
+	    || [ ! -f "$(BUILD_DIR)/Modules/config.c" ] \
+	    || ! grep -q WII_MAKEFILE_PATCHED "$(BUILD_DIR)/Makefile" 2>/dev/null; then \
 	    echo "Setup.local changed or config.c missing -- regenerating"; \
 	    cp "$(srcdir)/Modules/Setup.local" "$(BUILD_DIR)/Modules/Setup.local"; \
 	    rm -f "$(BUILD_DIR)/Modules/config.c"; \
@@ -401,19 +424,26 @@ libpython: configure frozen-modules ssl curl $(BUILD_DIR)/Modules/wiitoolsmodule
 			rm -f "$(BUILD_DIR)/$$o"; \
 		fi; \
 	done
-	$(MAKE) -j$(CPU_CORES) -C  "$(BUILD_DIR)" libpython$(VERSION).a
+	$(MAKE) -j$(CPU_CORES) -C  "$(BUILD_DIR)" libpython$(VERSION).a EXTRA_CFLAGS="$(WII_FORK_CFLAGS)"
 	@# Add wiitools to the library
 	$(AR) rcs "$(BUILD_DIR)/libpython$(VERSION).a" "$(BUILD_DIR)/Modules/wiitoolsmodule.o"
 	@# Compile and add Wii socket stubs (functions declared in libogc but not implemented)
-	$(CC) $(CFLAGS) $(CFLAGS_WII) -I"$(srcdir)/Include" -I"$(BUILD_DIR)" -DPy_BUILD_CORE \
+	$(CC) $(CFLAGS) $(CFLAGS_WII) $(WII_FORK_CFLAGS) -I"$(srcdir)/Include" -I"$(BUILD_DIR)" -DPy_BUILD_CORE \
 		-c "$(srcdir)/Modules/wii_socket_stubs.c" \
 		-o "$(BUILD_DIR)/Modules/wii_socket_stubs.o"
 	$(AR) rcs "$(BUILD_DIR)/libpython$(VERSION).a" "$(BUILD_DIR)/Modules/wii_socket_stubs.o"
 	@# Compile and add Wii POSIX stubs (signal/posix/fcntl/_ctypes functions newlib lacks)
-	$(CC) $(CFLAGS) $(CFLAGS_WII) -I"$(srcdir)/Include" -I"$(BUILD_DIR)" -DPy_BUILD_CORE \
+	$(CC) $(CFLAGS) $(CFLAGS_WII) $(WII_FORK_CFLAGS) -I"$(srcdir)/Include" -I"$(BUILD_DIR)" -DPy_BUILD_CORE \
 		-c "$(srcdir)/Modules/wii_posix_stubs.c" \
 		-o "$(BUILD_DIR)/Modules/wii_posix_stubs.o"
 	$(AR) rcs "$(BUILD_DIR)/libpython$(VERSION).a" "$(BUILD_DIR)/Modules/wii_posix_stubs.o"
+ifeq ($(WII_FORK),1)
+	@# Private heap + bounce I/O of the emulated processes (its own state is private, too)
+	$(CC) $(CFLAGS) $(CFLAGS_WII) $(WII_FORK_CFLAGS) -I"$(srcdir)/Include" -I"$(BUILD_DIR)" -DPy_BUILD_CORE \
+		-c "$(srcdir)/Modules/wii_pmalloc.c" \
+		-o "$(BUILD_DIR)/Modules/wii_pmalloc.o"
+	$(AR) rcs "$(BUILD_DIR)/libpython$(VERSION).a" "$(BUILD_DIR)/Modules/wii_pmalloc.o"
+endif
 
 python: libpython
 
@@ -521,7 +551,18 @@ wii-patch-makefile:
 
 wiitools-build: $(BUILD_DIR)/Modules/wiitoolsmodule.o
 
-$(BUILD_DIR)/Modules/wiitoolsmodule.o: $(srcdir)/Modules/wiitoolsmodule.c | curl
+# The fork setting changes how EVERY CPython object is compiled (-msdata=none,
+# WII_FORK_PRIV) but make does not track flags: when it changed, throw the objects away.
+WII_FORK_STAMP := $(BUILD_DIR)/.wii_fork_$(WII_FORK)
+$(WII_FORK_STAMP):
+	@mkdir -p "$(BUILD_DIR)"
+	@echo "WII_FORK=$(WII_FORK) differs from the last build -> rebuilding all CPython objects"
+	@find "$(BUILD_DIR)/Python" "$(BUILD_DIR)/Objects" "$(BUILD_DIR)/Modules" \
+	      "$(BUILD_DIR)/Parser" "$(BUILD_DIR)/Programs" -name '*.o' -delete 2>/dev/null || true
+	@rm -f "$(BUILD_DIR)/libpython$(VERSION).a" "$(BUILD_DIR)"/.wii_fork_*
+	@touch "$@"
+
+$(BUILD_DIR)/Modules/wiitoolsmodule.o: $(srcdir)/Modules/wiitoolsmodule.c $(WII_FORK_STAMP) | curl
 	@mkdir -p "$(BUILD_DIR)/Modules"
 	$(CC) \
 		-I$(srcdir)/Modules \
@@ -534,7 +575,7 @@ $(BUILD_DIR)/Modules/wiitoolsmodule.o: $(srcdir)/Modules/wiitoolsmodule.c | curl
 		-I$(srcdir)/curl/mbedtls/wii/include \
 		-I$(srcdir)/curl/mbedtls/tf-psa-crypto/include \
 		-I$(srcdir)/curl/mbedtls/tf-psa-crypto/drivers/builtin/include \
-		$(CFLAGS) $(CFLAGS_WII) -DPy_BUILD_CORE \
+		$(CFLAGS) $(CFLAGS_WII) $(WII_FORK_CFLAGS) -DPy_BUILD_CORE \
 		-c "$(srcdir)/Modules/wiitoolsmodule.c" \
 		-o "$(BUILD_DIR)/Modules/wiitoolsmodule.o"
 
@@ -572,6 +613,10 @@ py:
 	$(MAKE) pip-sd
 	$(MAKE) so-modules
 
+# headers of the mbedtls that libpython/curl link (libmbedtls.a etc. in
+# LIB_DIR); programs that use TLS themselves compile against exactly these
+MBEDTLS_INC := $(BUILD_DIR)/curl/mbedtls/install-wii/include
+
 install: py
 	@if [ "$$(id -u)" != "0" ]; then \
 		echo ""; \
@@ -601,6 +646,8 @@ endif
 	@cp "$(BUILD_DIR)/pyconfig.h" $(DEVKITPRO)/portlibs/ppc/include/Python/pyconfig.h
 	@cp curl/include/curl/*.h $(DEVKITPRO)/portlibs/ppc/include/curl/
 	@cp bitmap/include/*.h $(DEVKITPRO)/portlibs/ppc/include/bitmap/
+	@cp -r $(MBEDTLS_INC)/mbedtls $(MBEDTLS_INC)/psa \
+		$(MBEDTLS_INC)/tf-psa-crypto $(DEVKITPRO)/portlibs/ppc/include/
 
 	@chmod a+w $(LIB_DIR)/
 
@@ -616,6 +663,9 @@ remove:
 	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/Python
 	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/curl
 	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/bitmap
+	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/mbedtls
+	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/psa
+	@rm -rf $(DEVKITPRO)/portlibs/ppc/include/tf-psa-crypto
 	@if [ -d "$(LIB_DIR)" ]; then \
 		for f in "$(LIB_DIR)"/*.a; do \
 			base=$$(basename "$$f" .a); \

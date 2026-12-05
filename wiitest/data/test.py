@@ -2104,6 +2104,31 @@ def test_os_proc():
         raise AssertionError("kill of a reaped pid did not raise")
     step("os.kill on a Popen child", t_kill_popen)
 
+    def t_exec():
+        r = subprocess.run(["python", "-c",
+            "import os\nos.execlp('echo', 'echo', 'via-exec')\nprint('NOT REACHED')"],
+            capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout == "via-exec\n", (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run(["python", "-c",
+            "import os\nos.execv('sh', ['sh', '-c', 'exit 4'])"], capture_output=True, text=True)
+        assert r.returncode == 4, (r.returncode, r.stderr)
+        r = subprocess.run(["python", "-c",
+            "import os\ntry:\n os.execv('no-such-prog-xyz', ['x'])\nexcept OSError as e:\n print('OSError')"],
+            capture_output=True, text=True)
+        assert r.stdout == "OSError\n", (r.stdout, r.stderr)
+        return "output, exit code 4, OSError for a missing program"
+    step("os.exec* in a python child", t_exec)
+
+    def t_fork():
+        import errno
+        try:
+            os.fork()
+        except OSError as e:
+            assert e.errno == errno.ENOSYS and "Wii" in str(e), e
+            return "OSError(ENOSYS): " + str(e.strerror)[:40]
+        raise AssertionError("os.fork() did not raise")
+    step("os.fork -> clear OSError", t_fork)
+
     def t_errors():
         for fn, exc in ((lambda: os.kill(99999, 0), ProcessLookupError),
                         (lambda: os.waitpid(99999, 0), ChildProcessError),
@@ -2115,6 +2140,560 @@ def test_os_proc():
             raise AssertionError("no %s" % exc.__name__)
         return "ESRCH / ECHILD / OSError"
     step("error cases", t_errors)
+
+
+_fork_state = {"counter": 100, "items": [1, 2, 3], "name": "parent"}
+
+
+def test_fork():
+    """Real os.fork(): the child is a copy-on-write copy of the whole interpreter.
+
+    Every step is small on purpose: the first one that fails tells which layer
+    (private data, heap, stack, thread/GIL state, wait/exit) is the broken one.
+    Children never print (GX/terminal_print from another thread is unsafe): they
+    report through their exit status and through a file on the card."""
+    section("os.fork (real processes)")
+    import traceback, os, sys, time
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    try:
+        import wiitools as wt
+    except Exception as e:
+        fail("import wiitools", e)
+        return
+    if not wt.fork_available():
+        print("  [SKIP] this program was not started as an emulated process")
+        print("         (needs libogc with tuxedo and `make WII_FORK=1`)")
+        return
+
+    flag = os.path.join(sys.prefix, "tmp", "fork_test.txt")
+
+    def child_run(fn):
+        """fork(); the child runs fn() -> exit code; the parent returns the pid."""
+        pid = os.fork()
+        if pid == 0:
+            code = 99
+            try:
+                code = fn() or 0
+            except BaseException:
+                code = 98
+            finally:
+                os._exit(code)
+        return pid
+
+    def reap(pid):
+        p, st = os.waitpid(pid, 0)
+        assert p == pid, (p, pid)
+        return st
+
+    def t_info():
+        used, free = wt.heap_info()
+        assert used > 0 and free > 0, (used, free)
+        return "pid=%d heap used=%d KB free=%d KB cow=%s" % (
+            os.getpid(), used // 1024, free // 1024, wt.fork_stats())
+    step("private heap / pids", t_info)
+
+    def t_exit_status():
+        pid = child_run(lambda: 7)
+        st = reap(pid)
+        assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 7, hex(st)
+        return "child pid=%d status 7" % pid
+    step("fork + _exit(7) + waitpid", t_exit_status)
+
+    def t_ids():
+        me = os.getpid()
+        pid = child_run(lambda: 0 if (os.getppid() == me and os.getpid() != me) else 1)
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 0, hex(st)
+        assert os.getpid() == me
+        return "child has its own pid, ppid == %d" % me
+    step("getpid/getppid in the child", t_ids)
+
+    def t_globals():
+        def child():
+            _fork_state["counter"] += 1
+            _fork_state["items"].append(4)
+            _fork_state["name"] = "child"
+            ok_ = (_fork_state["counter"] == 101 and _fork_state["items"] == [1, 2, 3, 4]
+                   and _fork_state["name"] == "child")
+            return 0 if ok_ else 1
+        pid = child_run(child)
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 0, "child did not see its own writes"
+        assert _fork_state == {"counter": 100, "items": [1, 2, 3], "name": "parent"}, _fork_state
+        return "parent untouched by the child"
+    step("child writes are private (globals, list, dict)", t_globals)
+
+    def t_parent_after():
+        local = [10, 20, 30]
+        def child():
+            time.sleep(0.2)                       # let the parent write first
+            return 0 if (local == [10, 20, 30] and _fork_state["counter"] == 100) else 1
+        pid = child_run(child)
+        local.append(40)
+        _fork_state["counter"] = 555
+        st = reap(pid)
+        _fork_state["counter"] = 100
+        assert os.WEXITSTATUS(st) == 0, "the parent's writes leaked into the child"
+        return "child does not see later parent writes"
+    step("parent writes after fork are invisible to the child", t_parent_after)
+
+    def t_file():
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(flag), exist_ok=True)
+        def child():
+            with open(flag, "w") as f:
+                f.write("hello from the child " + "x" * 5000)
+            return 0
+        pid = child_run(child)
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 0, hex(st)
+        with open(flag) as f:
+            data = f.read()
+        os.remove(flag)
+        assert data.startswith("hello from the child") and len(data) > 5000, len(data)
+        return "%d bytes written by the child" % len(data)
+    step("child writes a file (private buffer -> DMA bounce)", t_file)
+
+    def t_many():
+        pids = [child_run(lambda i=i: 10 + i) for i in range(3)]
+        got = {}
+        for _ in pids:
+            p, st = os.wait()
+            got[p] = os.WEXITSTATUS(st)
+        assert sorted(got) == sorted(pids), (got, pids)
+        assert sorted(got.values()) == [10, 11, 12], got
+        return "3 children reaped by wait(): %s" % got
+    step("3 children + os.wait()", t_many)
+
+    def t_wnohang():
+        pid = child_run(lambda: (time.sleep(0.3), 5)[1])
+        r = os.waitpid(pid, os.WNOHANG)
+        assert r == (0, 0), r
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 5
+        return "WNOHANG -> (0, 0) while it runs"
+    step("waitpid(WNOHANG)", t_wnohang)
+
+    def t_grandchild():
+        def child():
+            g = child_run(lambda: 33)
+            st = reap(g)
+            return os.WEXITSTATUS(st) + 1
+        pid = child_run(child)
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 34, hex(st)
+        return "child forked a grandchild (33) -> 34"
+    step("grandchild", t_grandchild)
+
+    def t_echild():
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            return "ECHILD"
+        raise AssertionError("no ChildProcessError")
+    step("wait without children -> ECHILD", t_echild)
+
+    def t_thread_fork():
+        import threading
+        res = []
+        def body():
+            try:
+                os.fork()
+                res.append("forked")
+            except OSError as e:
+                res.append("OSError")
+        t = threading.Thread(target=body)
+        t.start()
+        t.join()
+        assert res == ["OSError"], res
+        return "fork() in a thread -> OSError (its stack is not private)"
+    step("fork from a non-main thread is refused", t_thread_fork)
+
+    def t_thread_in_child():
+        import threading
+        def child():
+            box = []
+            t = threading.Thread(target=lambda: box.append(sum(range(1000))))
+            t.start()
+            t.join()
+            return 0 if box == [499500] else 1
+        pid = child_run(child)
+        st = reap(pid)
+        assert os.WEXITSTATUS(st) == 0, hex(st)
+        return "a thread started in the child ran"
+    step("threads inside a forked child", t_thread_in_child)
+
+    def t_stats():
+        cow, demand, total, live = wt.fork_stats()
+        return "cow_breaks=%d demand=%d frames=%d live=%d" % (cow, demand, total, live)
+    step("page statistics", t_stats)
+
+
+def test_fork_diag():
+    """Measures HOW os.fork() behaves and prints plain statements: copy or move, shared or
+    copied pages (COW), cost of one fork, whether parent and children overlap in time or are
+    preempted, and whether the memory comes back.  One menu entry, everything at once.
+    Children never print; they leave timestamps in files under {prefix}/tmp."""
+    section("os.fork diagnosis")
+    import traceback, os, sys, time
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    try:
+        import wiitools as wt
+    except Exception as e:
+        fail("import wiitools", e)
+        return
+    if not wt.fork_available():
+        print("  [SKIP] this program was not started as an emulated process")
+        return
+
+    tmpdir = os.path.join(sys.prefix, "tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    clock = time.time
+
+    def child_run(fn):
+        pid = os.fork()
+        if pid == 0:
+            code = 99
+            try:
+                code = fn() or 0
+            except BaseException:
+                code = 98
+            finally:
+                os._exit(code)
+        return pid
+
+    def reap(pid):
+        p, st = os.waitpid(pid, 0)
+        assert p == pid, (p, pid)
+        return os.WEXITSTATUS(st)
+
+    marker = {"value": "before-fork", "blob": bytearray(300 * 1024)}   # 75 pages of data
+
+    def t_copy_not_move():
+        me = os.getpid()
+        def child():
+            same = marker["value"] == "before-fork"
+            marker["value"] = "child"
+            for i in range(0, len(marker["blob"]), 4096):
+                marker["blob"][i] = 1
+            return 0 if (same and os.getpid() != me) else 1
+        pid = child_run(child)
+        alive = os.getpid() == me and marker["value"] == "before-fork"
+        rc = reap(pid)
+        assert rc == 0, "the child did not start from the parent's data"
+        assert alive and marker["value"] == "before-fork" and marker["blob"][0] == 0, \
+            "the parent lost or changed its data"
+        return "COPIED: parent and child both exist (pid %d, child %d), both started with the same data, " \
+               "the child's writes did not reach the parent" % (me, pid)
+    step("copy or move?", t_copy_not_move)
+
+    def t_cost():
+        c0 = wt.fork_stats()
+        t0 = clock()
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        t1 = clock()
+        c1 = wt.fork_stats()
+        reap(pid)
+        c2 = wt.fork_stats()
+        new_frames = c1[2] - c0[2]
+        mode = "COPY-ON-WRITE (pages are shared until written)" if new_frames < 200 else \
+               "EAGER COPY (every page copied at fork, this is what Dolphin does)"
+        used, free = wt.heap_info()
+        return "%s; fork() took %.0f ms, %d new frames (= %d KB), heap in use %d KB; " \
+               "frames after wait: live %d -> %d" % (mode, (t1 - t0) * 1000, new_frames,
+                                                       new_frames * 4, used // 1024, c0[3], c2[3])
+    step("cost of one fork and page sharing", t_cost)
+
+    def t_cow_breaks():
+        c0 = wt.fork_stats()
+        def child():
+            blob = marker["blob"]
+            for i in range(0, len(blob), 4096):
+                blob[i] = 2
+            return 0
+        pid = child_run(child)
+        reap(pid)
+        c1 = wt.fork_stats()
+        breaks = c1[0] - c0[0]
+        if breaks > 0:
+            return "child writing 75 pages -> %d COW page copies (pages really were shared)" % breaks
+        return "0 COW page copies: the pages were already copied at fork (no copy-on-write on this CPU/emulator)"
+    step("copy-on-write breaks", t_cow_breaks)
+
+    def timeline(tag, work, nproc):
+        """parent + nproc children run work(path) at the same time; returns merged samples."""
+        paths = []
+        pids = []
+        for k in range(nproc):
+            path = os.path.join(tmpdir, "fork_diag_%s_%d.txt" % (tag, k + 1))
+            paths.append(path)
+            pids.append(child_run(lambda p=path: work(p)))
+        ppath = os.path.join(tmpdir, "fork_diag_%s_0.txt" % tag)
+        paths.insert(0, ppath)
+        work(ppath)
+        for pid in pids:
+            reap(pid)
+        samples = []
+        spans = []
+        for k, path in enumerate(paths):
+            with open(path) as f:
+                ts = [float(x) for x in f.read().split()]
+            os.remove(path)
+            samples += [(t, k) for t in ts]
+            spans.append((min(ts), max(ts), len(ts)))
+        samples.sort()
+        switches = sum(1 for a, b in zip(samples, samples[1:]) if a[1] != b[1])
+        overlap = max(s[0] for s in spans) < min(s[1] for s in spans)
+        return switches, overlap, spans
+
+    def work_sleep(path):
+        ts = []
+        for _ in range(25):
+            ts.append(clock())
+            time.sleep(0.02)
+        with open(path, "w") as f:
+            f.write(" ".join("%.4f" % t for t in ts))
+
+    def work_busy(path):
+        ts = []
+        end = clock() + 1.5
+        while clock() < end:
+            x = 0
+            for i in range(1500):
+                x += i * i
+            ts.append(clock())
+        with open(path, "w") as f:
+            f.write(" ".join("%.4f" % t for t in ts))
+
+    def t_overlap():
+        sw, ov, spans = timeline("sleep", work_sleep, 2)
+        assert ov, "the three processes did not run during the same time span"
+        return "3 processes sleeping in turns: they ran in the SAME time span, %d hand-overs between them " \
+               "(concurrent: yes)" % sw
+    step("concurrent? (processes that sleep)", t_overlap)
+
+    def t_preempt():
+        sw, ov, spans = timeline("busy", work_busy, 2)
+        n = [s[2] for s in spans]
+        if sw >= 6:
+            verdict = "the scheduler SWITCHES between busy processes (time slicing): %d hand-overs" % sw
+        else:
+            verdict = ("the processes ran one after the other: only %d hand-over(s). The CPU is " % sw +
+                       "cooperative at equal priority: a process that never blocks keeps it")
+        return "3 busy processes for ~1.5 s each; loops done parent/child1/child2 = %d/%d/%d; %s" % (
+            n[0], n[1], n[2], verdict)
+    step("parallel? (processes that compute)", t_preempt)
+
+    def t_cpu_share():
+        t0 = clock()
+        for i in range(60000):
+            pass
+        alone = clock() - t0
+        def child():
+            for i in range(60000):
+                pass
+            return 0
+        t0 = clock()
+        pid = child_run(child)
+        for i in range(60000):
+            pass
+        reap(pid)
+        both = clock() - t0
+        ratio = both / alone if alone > 0 else 0
+        if ratio < 1.4:
+            return "same work in 2 processes took %.2fx the time of 1: REAL parallelism" % ratio
+        return "same work in 2 processes took %.2fx the time of 1: no parallelism, one CPU shared " \
+               "(the Wii has a single core)" % ratio
+    step("speed-up with two processes", t_cpu_share)
+
+    def t_frames_back():
+        c0 = wt.fork_stats()
+        pids = [child_run(lambda: 0) for _ in range(3)]
+        peak = wt.fork_stats()[3]
+        for pid in pids:
+            reap(pid)
+        c1 = wt.fork_stats()
+        assert c1[3] <= c0[3] + 8, "frames were not given back: %d -> %d" % (c0[3], c1[3])
+        return "3 children: live frames %d -> peak %d -> %d after wait (memory returned)" % (
+            c0[3], peak, c1[3])
+    step("memory is returned after wait", t_frames_back)
+
+    def t_summary():
+        used, free = wt.heap_info()
+        cow, demand, total, live = wt.fork_stats()
+        return "pid %s, private heap %d KB used / %d KB left; pages: %d first-touch faults, " \
+               "%d COW copies, %d frames live" % (os.getpid(), used // 1024, free // 1024, demand, cow, live)
+    step("summary", t_summary)
+
+
+def test_mmu():
+    """Private address spaces per thread (wiitools.mmu_*): same effective address,
+    different memory per thread; fork = copy of a space."""
+    section("MMU address spaces")
+    import traceback, errno
+    if w.fork_available():
+        print("  [SKIP] this program runs as an emulated process (os.fork): the window at")
+        print("         0x10000000 holds Python's own data and heap, so threads cannot be")
+        print("         attached to other spaces (mmu_attach -> EPERM) and mmu_ea_* is unsafe.")
+        print("         Build with `make WII_FORK=0` to run this test.")
+        return
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    if not w.mmu_available():
+        ok("mmu_available", "not supported by this libogc - skipped")
+        return
+
+    def run_thread(space, pattern, result, rounds=100):
+        """Thread body: attach, write own pattern, sleep (-> thread switches),
+        verify after every switch, detach."""
+        w.mmu_attach(space)
+        try:
+            bad = 0
+            for i in range(rounds):
+                data = (pattern + str(i)).encode()
+                w.mmu_ea_write(0, data)
+                time.sleep(0.001)
+                if w.mmu_ea_read(0, len(data)) != data:
+                    bad += 1
+            result["bad"] = bad
+            result["final"] = w.mmu_ea_read(0, 8)
+        except Exception as e:
+            result["err"] = repr(e)
+        finally:
+            w.mmu_detach()
+
+    spaces = []
+
+    def t_basic():
+        s = w.mmu_space_new(2)
+        spaces.append(s)
+        w.mmu_write(s, 4090, b"crossing")            # spans the page border
+        assert w.mmu_read(s, 4090, 8) == b"crossing"
+        assert w.mmu_read(s, 0, 4) == b"\0\0\0\0"
+        return "space %d" % s
+    step("new / write / read across a page border", t_basic)
+
+    def t_not_attached():
+        try:
+            w.mmu_ea_read(0, 4)
+        except OSError as e:
+            assert e.errno == errno.ENXIO, e
+            assert w.mmu_current() == -1
+            return "ENXIO"
+        raise AssertionError("no error")
+    step("effective address needs attach", t_not_attached)
+
+    def t_two_threads():
+        a = w.mmu_space_new(1)
+        b = w.mmu_space_new(1)
+        spaces.extend([a, b])
+        ra, rb = {}, {}
+        ta = threading.Thread(target=run_thread, args=(a, "AAAA", ra))
+        tb = threading.Thread(target=run_thread, args=(b, "BBBB", rb))
+        ta.start(); tb.start(); ta.join(); tb.join()
+        assert "err" not in ra and "err" not in rb, (ra, rb)
+        assert ra["bad"] == 0 and rb["bad"] == 0, (ra, rb)
+        assert ra["final"].startswith(b"AAAA") and rb["final"].startswith(b"BBBB")
+        assert w.mmu_read(a, 0, 4) == b"AAAA" and w.mmu_read(b, 0, 4) == b"BBBB"
+        return "same address, own data"
+    step("two threads, same address, own memory", t_two_threads)
+
+    def t_fork():
+        parent = w.mmu_space_new(1)
+        spaces.append(parent)
+        w.mmu_write(parent, 0, b"parent-data")
+        child = w.mmu_space_fork(parent)
+        spaces.append(child)
+        assert w.mmu_read(child, 0, 11) == b"parent-data"
+        r = {}
+        t = threading.Thread(target=run_thread, args=(child, "KID_", r, 20))
+        t.start(); t.join()
+        assert "err" not in r and r["bad"] == 0, r
+        assert w.mmu_read(parent, 0, 11) == b"parent-data"      # untouched
+        assert w.mmu_read(child, 0, 4) == b"KID_"
+        return "child diverged, parent untouched"
+    step("fork = copy of a space", t_fork)
+
+    def t_busy_and_free():
+        s = w.mmu_space_new(1)
+        spaces.append(s)
+        started, release = threading.Event(), threading.Event()
+
+        def holder():
+            w.mmu_attach(s)
+            try:
+                started.set()
+                release.wait(10)
+            finally:
+                w.mmu_detach()
+        t = threading.Thread(target=holder)
+        t.start()
+        assert started.wait(10)
+        try:
+            w.mmu_space_free(s)
+            raise AssertionError("freed while attached")
+        except OSError as e:
+            assert e.errno == errno.EBUSY, e
+        release.set(); t.join()
+        w.mmu_space_free(s)
+        spaces.remove(s)
+        return "EBUSY while attached, freed afterwards"
+    step("free refuses an attached space", t_busy_and_free)
+
+    def t_errors():
+        for fn, args in ((w.mmu_read, (999, 0, 4)), (w.mmu_space_new, (0,)),
+                         (w.mmu_space_new, (4097,)), (w.mmu_read, (spaces[0], 8190, 8))):
+            try:
+                fn(*args)
+            except OSError:
+                continue
+            raise AssertionError("no error for %s%r" % (fn.__name__, args))
+        return "bad id / pages / range rejected"
+    step("error cases", t_errors)
+
+    def t_cleanup():
+        for s in list(spaces):
+            w.mmu_space_free(s)
+        spaces.clear()
+        # after the last space the MMU state is restored; a new one works again
+        s = w.mmu_space_new(1)
+        w.mmu_space_free(s)
+        return "all freed, MMU state restored"
+    step("free all spaces", t_cleanup)
 
 
 def test_paths():
@@ -3836,6 +4415,9 @@ MENU = [
     ("subprocess",    lambda: _run_single(test_subprocess)),
     ("kill children", lambda: _run_single(test_kill)),
     ("os.kill/waitpid/spawn", lambda: _run_single(test_os_proc)),
+    ("os.fork (real)", lambda: _run_single(test_fork)),
+    ("os.fork Diagnose", lambda: _run_single(test_fork_diag)),
+    ("MMU address spaces", lambda: _run_single(test_mmu)),
     ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
     ("stress (hostile children)", lambda: _run_single(test_stress)),
     ("DANGER: py child eats all memory", lambda: _run_single(_danger("heap"))),

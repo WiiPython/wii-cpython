@@ -26,6 +26,10 @@ extern const unsigned char test_py_end[];
 
 #include <fat.h>
 
+#ifdef WII_FORK
+#include "../../dlfcn/wii_fork.h"
+#endif
+
 void wait(int time) {
     for (int i = 0; i < time; ++i) {
         VIDEO_WaitVSync();
@@ -33,7 +37,7 @@ void wait(int time) {
 }
 
 
-int main(void) {
+static int app_main(void) {
 
     char *script;
     size_t script_len;
@@ -99,3 +103,20 @@ int main(void) {
     terminal_print("done");
     return 0;
 }
+
+#ifdef WII_FORK
+/* The program is process 1 of the emulated processes: libpython's data (linker sections
+ * .pydata/.bss.priv, see fork.ld), its heap and the stack of app_main() live in a private
+ * address space, which os.fork() copies copy-on-write (dlfcn/wii_fork.c). */
+int main(void) {
+    int rc = wii_proc_boot(app_main);
+    if (rc < 0) {
+        SYS_Report("wii_proc_boot failed: no private address spaces (needs tuxedo libogc)\n");
+    }
+    return rc;
+}
+#else
+int main(void) {
+    return app_main();
+}
+#endif

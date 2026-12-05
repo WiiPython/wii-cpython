@@ -1798,6 +1798,13 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         (import_paths && count && *count > 0 && import_paths[0])
         ? import_paths[0] : "python";
 
+#ifdef WII_FORK_PRIV
+    {   /* fork() callbacks: hand the forking thread's per-thread state to the child */
+        extern void _Py_wii_fork_install(void);
+        _Py_wii_fork_install();
+    }
+#endif
+
 #if defined(WII_BUILD)
     /* Priority scale: LWP 127 = highest, 0 = lowest, and there is no time
      * slicing between threads of equal priority.  Child programs run at LWP 0
@@ -2117,9 +2124,30 @@ Py_Init_Custom(const char** import_paths, size_t *count,
         "    _f.__qualname__ = _name\n"
         "    return _f\n"
         "for _n in ('kill', 'waitpid', 'wait', 'spawnv', 'spawnve', 'spawnvp', 'spawnvpe',\n"
-        "           'spawnl', 'spawnle', 'spawnlp', 'spawnlpe'):\n"
+        "           'spawnl', 'spawnle', 'spawnlp', 'spawnlpe', 'execv', 'execve',\n"
+        "           'execvp', 'execvpe', 'execl', 'execle', 'execlp', 'execlpe'):\n"
         "    setattr(os, _n, _wii_lazy(_n))\n"
         "os.P_WAIT, os.P_NOWAIT, os.P_NOWAITO = 0, 1, 1\n"
+        "# A real fork() exists only in a program started as an emulated process\n"
+        "# (dlfcn/wii_fork.c: private address space per process, copy-on-write).  Then\n"
+        "# the native os.fork() is kept (it calls the wrapped fork()); the child just\n"
+        "# learns its new pid/ppid.  Otherwise fail with a clear message instead of\n"
+        "# newlib's bare ENOSYS.\n"
+        "try:\n"
+        "    import wiitools as _wt\n"
+        "    _wii_fork_ok = _wt.fork_available() and hasattr(os, 'register_at_fork')\n"
+        "except Exception:\n"
+        "    _wii_fork_ok = False\n"
+        "if _wii_fork_ok:\n"
+        "    def _wii_fork_child():\n"
+        "        _wii_ids[:] = list(_wt.fork_ids())\n"
+        "    os.register_at_fork(after_in_child=_wii_fork_child)\n"
+        "else:\n"
+        "    def _wii_fork():\n"
+        "        import errno\n"
+        "        raise OSError(errno.ENOSYS, 'fork() is not supported on the Wii '\n"
+        "                      '(use subprocess, os.spawn*() or os.exec*())')\n"
+        "    os.fork = _wii_fork\n"
         "if not hasattr(os, 'WNOHANG'):\n"
         "    os.WNOHANG = 1\n"
         "if not hasattr(os, 'WIFEXITED'):\n"

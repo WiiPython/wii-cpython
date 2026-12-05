@@ -6,6 +6,9 @@
 #include "osdefs.h"               // SEP
 
 #include <stdlib.h>               // mbstowcs()
+#ifdef WII_FORK_PRIV
+#  include "../Modules/wii_pmalloc.h"   // wii_io_read(), wii_io_write()
+#endif
 #ifdef HAVE_UNISTD_H
 #  include <unistd.h>             // getcwd()
 #endif
@@ -1905,6 +1908,8 @@ _Py_read(int fd, void *buf, size_t count)
                 errno = EAGAIN;
             }
         }
+#elif defined(WII_FORK_PRIV)
+        n = wii_io_read(fd, buf, count);   /* buf may be private: no DMA into it */
 #else
         n = read(fd, buf, count);
 #endif
@@ -1981,6 +1986,8 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
                 errno = EAGAIN;
                 c /= 2;
             } while (c > 0);
+#elif defined(WII_FORK_PRIV)
+            n = wii_io_write(fd, buf, count);   /* buf may be private: no DMA from it */
 #else
             n = write(fd, buf, count);
 #endif
@@ -2007,6 +2014,8 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
                 errno = EAGAIN;
                 c /= 2;
             } while (c > 0);
+#elif defined(WII_FORK_PRIV)
+            n = wii_io_write(fd, buf, count);
 #else
             n = write(fd, buf, count);
 #endif

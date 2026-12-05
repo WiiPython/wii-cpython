@@ -53,6 +53,21 @@ static void set_allocator_unlocked(PyMemAllocatorDomain, PyMemAllocatorEx *);
 
 /* the default raw allocator (wraps malloc) */
 
+#ifdef WII_FORK_PRIV
+/* Wii with fork(): the heap of a process lives in its private address window so that
+ * fork() can copy it (Modules/wii_pmalloc.c).  Blocks from libc are still accepted. */
+#  include "../Modules/wii_pmalloc.h"
+#  define RAW_MALLOC(n)      wii_pmalloc(n)
+#  define RAW_CALLOC(n, s)   wii_pcalloc((n), (s))
+#  define RAW_REALLOC(p, n)  wii_prealloc((p), (n))
+#  define RAW_FREE(p)        wii_pfree(p)
+#else
+#  define RAW_MALLOC(n)      malloc(n)
+#  define RAW_CALLOC(n, s)   calloc((n), (s))
+#  define RAW_REALLOC(p, n)  realloc((p), (n))
+#  define RAW_FREE(p)        free(p)
+#endif
+
 void *
 _PyMem_RawMalloc(void *Py_UNUSED(ctx), size_t size)
 {
@@ -62,7 +77,7 @@ _PyMem_RawMalloc(void *Py_UNUSED(ctx), size_t size)
        To solve these problems, allocate an extra byte. */
     if (size == 0)
         size = 1;
-    return malloc(size);
+    return RAW_MALLOC(size);
 }
 
 void *
@@ -76,7 +91,7 @@ _PyMem_RawCalloc(void *Py_UNUSED(ctx), size_t nelem, size_t elsize)
         nelem = 1;
         elsize = 1;
     }
-    return calloc(nelem, elsize);
+    return RAW_CALLOC(nelem, elsize);
 }
 
 void *
@@ -84,13 +99,13 @@ _PyMem_RawRealloc(void *Py_UNUSED(ctx), void *ptr, size_t size)
 {
     if (size == 0)
         size = 1;
-    return realloc(ptr, size);
+    return RAW_REALLOC(ptr, size);
 }
 
 void
 _PyMem_RawFree(void *Py_UNUSED(ctx), void *ptr)
 {
-    free(ptr);
+    RAW_FREE(ptr);
 }
 
 #ifdef WITH_MIMALLOC
@@ -624,7 +639,7 @@ _PyMem_ArenaAlloc(void *Py_UNUSED(ctx), size_t size)
     (void)_PyAnnotateMemoryMap(ptr, size, "cpython:pymalloc");
     return ptr;
 #else
-    return malloc(size);
+    return RAW_MALLOC(size);       /* WII_FORK_PRIV: arenas must be private, too */
 #endif
 }
 
@@ -650,7 +665,7 @@ _PyMem_ArenaFree(void *Py_UNUSED(ctx), void *ptr,
     }
     munmap(ptr, size);
 #else
-    free(ptr);
+    RAW_FREE(ptr);
 #endif
 }
 

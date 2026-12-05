@@ -278,6 +278,18 @@ wii_thr_reap(void)
         PyMem_RawFree(victim);
     }
 }
+
+#ifdef WII_FORK_PRIV
+#  include "../dlfcn/wii_mmu.h"
+/* Called in a forked child (Python/pystate.c): the threads of the parent do not exist
+ * here, so forget them (their nodes are simply leaked inside the child). */
+void
+_PyThread_wii_after_fork(void)
+{
+    wii_thr_list = NULL;
+    wii_thr_mutex = (PyMutex){0};
+}
+#endif
 #endif
 
 typedef struct {
@@ -285,6 +297,9 @@ typedef struct {
     void *arg;
 #ifdef WII_BUILD
     wii_thr *node;
+#endif
+#ifdef WII_FORK_PRIV
+    int space;               /* address space of the creator (-1: none)         */
 #endif
 } pythread_callback;
 
@@ -298,11 +313,26 @@ pythread_wrapper(void *arg)
 #ifdef WII_BUILD
     wii_thr *node = callback->node;
 #endif
+#ifdef WII_FORK_PRIV
+    /* The callback lives in the shared libc heap: this thread cannot see the private
+     * window of its process (func_arg, node, ...) before it has attached to it. */
+    int space = callback->space;
+    free(arg);
+    if (space >= 0) {
+        wii_mmu_attach(space);
+    }
+#else
     PyMem_RawFree(arg);
+#endif
 
     func(func_arg);
 #ifdef WII_BUILD
     node->done = 1;
+#endif
+#ifdef WII_FORK_PRIV
+    if (space >= 0) {
+        wii_mmu_detach();      /* must happen before the thread ends */
+    }
 #endif
     return NULL;
 }
@@ -348,7 +378,11 @@ do_start_joinable_thread(void (*func)(void *), void *arg, pthread_t* out_id)
       return -1;
     }
 #endif
+#ifdef WII_FORK_PRIV
+    pythread_callback *callback = malloc(sizeof(pythread_callback));   /* shared heap */
+#else
     pythread_callback *callback = PyMem_RawMalloc(sizeof(pythread_callback));
+#endif
 
     if (callback == NULL) {
 #ifdef WII_BUILD
@@ -361,6 +395,9 @@ do_start_joinable_thread(void (*func)(void *), void *arg, pthread_t* out_id)
     callback->arg = arg;
 #ifdef WII_BUILD
     callback->node = node;
+#endif
+#ifdef WII_FORK_PRIV
+    callback->space = wii_mmu_current();
 #endif
 
     status = pthread_create(&th,
@@ -376,7 +413,11 @@ do_start_joinable_thread(void (*func)(void *), void *arg, pthread_t* out_id)
 #endif
 
     if (status != 0) {
+#ifdef WII_FORK_PRIV
+        free(callback);
+#else
         PyMem_RawFree(callback);
+#endif
 #ifdef WII_BUILD
         PyMem_RawFree(node);
 #endif

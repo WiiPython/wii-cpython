@@ -450,9 +450,27 @@ def os_kill(pid, sig):
         p.kill(sig)
 
 
+def _fork_wait(pid):
+    """Children made by the real os.fork() (dlfcn/wii_fork.c), never blocks.
+    None: the caller has no such child; (0, 0): they all still run; else (pid, status)."""
+    global _wt
+    try:
+        if _wt is None:
+            import wiitools
+            _wt = wiitools
+        if not _wt.fork_available():
+            return None
+        return _wt.fork_wait(pid if pid > 0 else -1, True)
+    except Exception:
+        return None
+
+
 def os_waitpid(pid, options=0):
     nohang = bool(options & 1)             # WNOHANG
     while True:
+        fr = _fork_wait(pid)
+        if fr is not None and fr[0]:
+            return fr
         if pid > 0:
             p = _find_proc(pid)
             cands = [p] if p is not None and not p._waited else []
@@ -463,6 +481,11 @@ def os_waitpid(pid, options=0):
                     cands[q.pid] = q
             cands = list(cands.values())
         if not cands:
+            if fr is not None:             # forked children exist, none has ended yet
+                if nohang:
+                    return 0, 0
+                time.sleep(0.01)
+                continue
             raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD))
         for p in cands:
             if p.done.is_set():
@@ -522,6 +545,43 @@ def os_spawnle(mode, file, *args):
 
 os_spawnlp = os_spawnl
 os_spawnlpe = os_spawnle
+
+
+# os.exec*(): "replace the current process".  There is no process image to
+# replace, so run the program as a child, wait for it and end the CURRENT process
+# with its exit status (SystemExit: in a python child that ends only the child,
+# in the main program it ends the script).  It never returns, like the real one;
+# a program that cannot be found raises OSError first, also like the real one.
+def os_execve(file, args, env=None):
+    if not args:
+        raise ValueError("execv() arg 2 must not be empty")
+    for f in (sys.stdout, sys.stderr):
+        try:
+            f.flush()
+        except Exception:
+            pass
+    rc = os_spawnve(0, file, args, env)
+    raise SystemExit(rc if rc >= 0 else 128 + (-rc))
+
+
+def os_execv(file, args):
+    os_execve(file, args, None)
+
+
+os_execvp = os_execv
+os_execvpe = os_execve
+
+
+def os_execl(file, *args):
+    os_execve(file, args, None)
+
+
+def os_execle(file, *args):
+    os_execve(file, args[:-1], args[-1])
+
+
+os_execlp = os_execl
+os_execlpe = os_execle
 
 
 # ---------------------------------------------------------------- resolving --

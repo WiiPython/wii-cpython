@@ -5775,6 +5775,197 @@ static PyObject* wt_elf_kill(PyObject *self, PyObject *args)
     return PyBool_FromLong(wii_spawn_kill(p, force));
 }
 
+/* ---------------------------------------------------------------------------
+ * Private address spaces per thread (dlfcn/wii_mmu.c).  Only a window of up to
+ * 16 MB at 0x10000000 is private (pages appear on first touch, forks share them
+ * copy-on-write); in a WII_FORK_PRIV build that window holds Python's own data and
+ * heap (see dlfcn/wii_fork.c), otherwise all Python objects stay shared.  Spaces are
+ * small integer ids, never raw pointers.
+ * ------------------------------------------------------------------------- */
+#include "../dlfcn/wii_mmu.h"
+#include "../dlfcn/wii_fork.h"
+#ifdef WII_FORK_PRIV
+#  include "wii_pmalloc.h"
+#endif
+
+static PyObject* wt_mmu_err(int rc)
+{
+    errno = -rc;
+    return PyErr_SetFromErrno(PyExc_OSError);
+}
+
+static PyObject* wt_mmu_available(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+    return PyBool_FromLong(wii_mmu_available());
+}
+
+static PyObject* wt_mmu_space_new(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int pages = 1, rc;
+    if (!PyArg_ParseTuple(args, "|i:mmu_space_new", &pages)) return NULL;
+    rc = wii_mmu_space_new(pages);
+    return rc < 0 ? wt_mmu_err(rc) : PyLong_FromLong(rc);
+}
+
+static PyObject* wt_mmu_space_fork(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int id, rc;
+    if (!PyArg_ParseTuple(args, "i:mmu_space_fork", &id)) return NULL;
+    rc = wii_mmu_space_fork(id);
+    return rc < 0 ? wt_mmu_err(rc) : PyLong_FromLong(rc);
+}
+
+static PyObject* wt_mmu_space_free(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int id, rc;
+    if (!PyArg_ParseTuple(args, "i:mmu_space_free", &id)) return NULL;
+    rc = wii_mmu_space_free(id);
+    return rc < 0 ? wt_mmu_err(rc) : py_none();
+}
+
+static PyObject* wt_mmu_attach(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int id, rc;
+    if (!PyArg_ParseTuple(args, "i:mmu_attach", &id)) return NULL;
+#ifdef WII_FORK_PRIV
+    /* Python's own data and heap live in this process's space: moving the thread
+     * to another space would cut it off from them. */
+    if (wii_proc_available() > 0) return wt_mmu_err(-EPERM);
+#endif
+    rc = wii_mmu_attach(id);
+    return rc < 0 ? wt_mmu_err(rc) : py_none();
+}
+
+static PyObject* wt_mmu_detach(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+#ifdef WII_FORK_PRIV
+    if (wii_proc_available() > 0) return wt_mmu_err(-EPERM);
+#endif
+    int rc = wii_mmu_detach();
+    return rc < 0 ? wt_mmu_err(rc) : py_none();
+}
+
+static PyObject* wt_mmu_current(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+    int rc = wii_mmu_current();
+    return rc < -1 ? wt_mmu_err(rc) : PyLong_FromLong(rc);
+}
+
+static PyObject* wt_mmu_read(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int id; unsigned off, n;
+    if (!PyArg_ParseTuple(args, "iII:mmu_read", &id, &off, &n)) return NULL;
+    if (n > WII_MMU_MAX_PAGES * WII_MMU_PAGE) { errno = ERANGE; return PyErr_SetFromErrno(PyExc_OSError); }
+    PyObject *b = PyBytes_FromStringAndSize(NULL, n);
+    if (!b) return NULL;
+    int rc = wii_mmu_rw(id, off, PyBytes_AS_STRING(b), n, 0);
+    if (rc < 0) { Py_DECREF(b); return wt_mmu_err(rc); }
+    return b;
+}
+
+static PyObject* wt_mmu_write(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int id; unsigned off; Py_buffer buf;
+    if (!PyArg_ParseTuple(args, "iIy*:mmu_write", &id, &off, &buf)) return NULL;
+    int rc = wii_mmu_rw(id, off, buf.buf, (unsigned)buf.len, 1);
+    PyBuffer_Release(&buf);
+    return rc < 0 ? wt_mmu_err(rc) : PyLong_FromLong(rc);
+}
+
+/* Access through the effective address, i.e. what the CALLING thread sees. */
+static int wt_mmu_ea_ok(unsigned off, unsigned n)
+{
+    int id = wii_mmu_current(), pages;
+    if (id < 0) { errno = ENXIO; return 0; }              /* not attached */
+    pages = wii_mmu_space_pages(id);
+    if (pages < 0 || off > (unsigned)pages * WII_MMU_PAGE ||
+        n > (unsigned)pages * WII_MMU_PAGE - off) { errno = ERANGE; return 0; }
+    return 1;
+}
+
+static PyObject* wt_mmu_ea_read(PyObject *self, PyObject *args)
+{
+    (void)self;
+    unsigned off, n;
+    if (!PyArg_ParseTuple(args, "II:mmu_ea_read", &off, &n)) return NULL;
+    if (!wt_mmu_ea_ok(off, n)) return PyErr_SetFromErrno(PyExc_OSError);
+    PyObject *b = PyBytes_FromStringAndSize(NULL, n);
+    if (!b) return NULL;
+    memcpy(PyBytes_AS_STRING(b), (const void *)(WII_MMU_EA + off), n);
+    return b;
+}
+
+static PyObject* wt_mmu_ea_write(PyObject *self, PyObject *args)
+{
+    (void)self;
+    unsigned off; Py_buffer buf;
+    if (!PyArg_ParseTuple(args, "Iy*:mmu_ea_write", &off, &buf)) return NULL;
+    if (!wt_mmu_ea_ok(off, (unsigned)buf.len)) { PyBuffer_Release(&buf); return PyErr_SetFromErrno(PyExc_OSError); }
+    memcpy((void *)(WII_MMU_EA + off), buf.buf, buf.len);
+    Py_ssize_t written = buf.len;
+    PyBuffer_Release(&buf);
+    return PyLong_FromSsize_t(written);
+}
+
+/* ---- real fork() (dlfcn/wii_fork.c) ---------------------------------------------- */
+static PyObject* wt_fork_available(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+    return PyBool_FromLong(wii_proc_available() > 0);
+}
+
+static PyObject* wt_fork_ids(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+    return Py_BuildValue("(ii)", wii_proc_pid(), wii_proc_ppid());
+}
+
+/* fork_wait(pid, nohang=False) -> (pid, wait_status) | (0, 0) | None (no such child) */
+static PyObject* wt_fork_wait(PyObject *self, PyObject *args)
+{
+    int pid, nohang = 0, rc, st = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "i|p:fork_wait", &pid, &nohang)) return NULL;
+    for (;;) {
+        rc = wii_proc_wait(pid, &st);
+        if (rc != 0 || nohang) break;
+        Py_BEGIN_ALLOW_THREADS
+        usleep(2000);
+        Py_END_ALLOW_THREADS
+        if (PyErr_CheckSignals() != 0) return NULL;
+    }
+    if (rc == -ECHILD) Py_RETURN_NONE;
+    if (rc < 0) return wt_mmu_err(rc);
+    return Py_BuildValue("(ii)", rc, rc ? (st & 0xff) << 8 : 0);
+}
+
+static PyObject* wt_fork_stats(PyObject *self, PyObject *args)
+{
+    (void)self; (void)args;
+    return Py_BuildValue("(iiii)", wii_mmu_stat(WII_MMU_STAT_COW_BREAKS),
+                         wii_mmu_stat(WII_MMU_STAT_DEMAND), wii_mmu_stat(WII_MMU_STAT_FRAMES),
+                         wii_mmu_stat(WII_MMU_STAT_LIVE));
+}
+
+static PyObject* wt_heap_info(PyObject *self, PyObject *args)
+{
+    size_t used = 0, avail = 0;
+    (void)self; (void)args;
+#ifdef WII_FORK_PRIV
+    wii_pheap_info(&used, &avail);
+#endif
+    return Py_BuildValue("(nn)", (Py_ssize_t)used, (Py_ssize_t)avail);
+}
+
 /* End a sub-interpreter whose thread(s) had to be force-stopped (see
  * Modules/wii_reclaim.h for the whole story).  Without this the parked thread
  * keeps the interpreter's GIL, and Py_Finalize() later waits for that GIL
@@ -5872,6 +6063,22 @@ static PyMethodDef wiitools_methods[] = {
      "lwp_suspend(id) -> int : LWP_SuspendThread() - parks that thread forever (last resort to stop a runaway sub-interpreter thread; may leave locks held)"},
     {"elf_poll", wt_elf_poll, METH_VARARGS, "elf_poll(handle) -> int | None : exit status once main() returned, else None"},
     {"elf_free", wt_elf_free, METH_VARARGS, "elf_free(handle) : join the thread and release the program (OSError if still running)"},
+    {"mmu_available", wt_mmu_available, METH_NOARGS, "mmu_available() -> bool : private address spaces per thread are supported (tuxedo libogc only)"},
+    {"mmu_space_new", wt_mmu_space_new, METH_VARARGS, "mmu_space_new(pages=1) -> id : new zero-filled address space (window of up to 4096 pages at 0x10000000)"},
+    {"mmu_space_fork", wt_mmu_space_fork, METH_VARARGS, "mmu_space_fork(id) -> id : new space holding a copy of every page of `id`"},
+    {"mmu_space_free", wt_mmu_space_free, METH_VARARGS, "mmu_space_free(id) : release a space (OSError EBUSY while a thread is attached)"},
+    {"mmu_attach", wt_mmu_attach, METH_VARARGS, "mmu_attach(id) : the calling thread sees space `id` at 0x10000000 from now on"},
+    {"mmu_detach", wt_mmu_detach, METH_NOARGS, "mmu_detach() : calling thread back to the default view (must be called before the thread ends)"},
+    {"mmu_current", wt_mmu_current, METH_NOARGS, "mmu_current() -> id | -1 : space the calling thread is attached to"},
+    {"mmu_read", wt_mmu_read, METH_VARARGS, "mmu_read(id, offset, n) -> bytes : read a space through its physical frames (any thread)"},
+    {"mmu_write", wt_mmu_write, METH_VARARGS, "mmu_write(id, offset, data) -> int : write a space through its physical frames (any thread)"},
+    {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
+    {"fork_available", wt_fork_available, METH_NOARGS, "fork_available() -> bool : this program was started as an emulated process (real os.fork possible)"},
+    {"fork_ids", wt_fork_ids, METH_NOARGS, "fork_ids() -> (pid, ppid) of the calling process (the program is pid 1)"},
+    {"fork_wait", wt_fork_wait, METH_VARARGS, "fork_wait(pid, nohang=False) -> (pid, status) | (0, 0) | None : reap a forked child (pid -1 = any); None if the caller has no such child"},
+    {"fork_stats", wt_fork_stats, METH_NOARGS, "fork_stats() -> (cow_breaks, demand_faults, frames_total, frames_live)"},
+    {"heap_info", wt_heap_info, METH_NOARGS, "heap_info() -> (in_use, free) bytes of the private heap of this process ((0, 0) without one)"},
+    {"mmu_ea_write", wt_mmu_ea_write, METH_VARARGS, "mmu_ea_write(offset, data) -> int : write through the effective address (calling thread's view)"},
     {"fatInitDefault", fatinit, METH_VARARGS, "Mount SD card and USB"},
     {"VIDEO_WaitVSync", video_waitvsync, METH_VARARGS, "Wait one video frame"},
 	{ "usleep", usleep2, METH_VARARGS, "usleep"},
