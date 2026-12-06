@@ -2336,6 +2336,58 @@ def test_fork():
         return "a thread started in the child ran"
     step("threads inside a forked child", t_thread_in_child)
 
+    import signal
+
+    def sleeper():
+        while True:
+            time.sleep(0.01)
+
+    def t_kill_exists():
+        pid = child_run(lambda: (time.sleep(0.2), 0)[1])
+        os.kill(pid, 0)
+        reap(pid)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return "kill(pid, 0) works while the child exists, ESRCH after wait"
+        raise AssertionError("no ProcessLookupError for a reaped child")
+    step("kill(pid, 0)", t_kill_exists)
+
+    def t_sigkill():
+        live0 = wt.fork_stats()[3]
+        pid = child_run(sleeper)
+        time.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        p, st = os.waitpid(pid, 0)
+        assert p == pid and os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGKILL, hex(st)
+        assert wt.fork_stats()[3] <= live0 + 8, "memory of the killed child was not returned"
+        return "SIGKILL: wait status says 'killed by signal 9', memory returned"
+    step("os.kill(child, SIGKILL)", t_sigkill)
+
+    def t_sigterm_default():
+        pid = child_run(sleeper)
+        time.sleep(0.1)
+        os.kill(pid, signal.SIGTERM)
+        p, st = os.waitpid(pid, 0)
+        assert os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGTERM, hex(st)
+        return "SIGTERM without a handler ends the child 'by signal 15'"
+    step("os.kill(child, SIGTERM), default action", t_sigterm_default)
+
+    def t_sigterm_handler():
+        def child():
+            def handler(sig, frame):
+                os._exit(40 + (sig == signal.SIGTERM))
+            signal.signal(signal.SIGTERM, handler)
+            sleeper()
+        pid = child_run(child)
+        time.sleep(0.2)
+        os.kill(pid, signal.SIGTERM)
+        st = reap(pid)
+        assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 41, \
+            "the Python handler did not run (wait status %#x)" % st
+        return "the child's own SIGTERM handler ran (exit 41)"
+    step("os.kill(child, SIGTERM), Python handler", t_sigterm_handler)
+
     def t_stats():
         cow, demand, total, live = wt.fork_stats()
         return "cow_breaks=%d demand=%d frames=%d live=%d" % (cow, demand, total, live)

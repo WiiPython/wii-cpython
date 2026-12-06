@@ -54,6 +54,9 @@ void *wii_mmu_self(void);
  * after creating a thread (cheap, idempotent). */
 void wii_mmu_refresh(void);
 int wii_mmu_reap(void *thread);
+/* Suspends and forgets all threads attached to space id, except `except_thr` (may be
+ * NULL).  For killing a process: they never run again.  -> number of threads stopped. */
+int wii_mmu_suspend_threads(int id, void *except_thr);
 
 /* Copy bytes from/to a space through its physical frames (works from any thread,
  * attached or not).  Returns n on success. */

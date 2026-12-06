@@ -48,6 +48,23 @@ int wii_proc_fork(void);
  * none has finished (and nohang != 0 or still running), -ECHILD if there is none. */
 int wii_proc_wait(int pid, int *status);
 
+/* Like wii_proc_wait(), plus *termsig = the signal that ended the child (0 = it exited). */
+int wii_proc_wait_ex(int pid, int *status, int *termsig);
+
+/* kill() for forked processes: 0 = exists?, SIGKILL = stop it now, others are delivered by
+ * the child's watcher thread.  -ESRCH if there is no such (unreaped) forked process. */
+int wii_proc_kill(int pid, int sig);
+
+/* For the watcher thread of a process: the signal sent to it (0 = none), and forget it. */
+int wii_proc_take_signal(void);
+
+/* 1 once the calling process has ended or was killed: a thread that attached too late to
+ * be stopped by that must detach and end by itself. */
+int wii_proc_is_dead(void);
+
+/* The calling forked process ends "by signal sig" (all its threads stop). */
+void wii_proc_die(int sig);
+
 /* Ends the calling forked process (never returns); process 1 is not affected. */
 void wii_proc_exit(int status);
 

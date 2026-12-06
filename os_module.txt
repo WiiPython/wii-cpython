@@ -1,0 +1,128 @@
+os-Funktionen: auf dem PC (CPython 3.13, Linux) vorhanden, auf der Wii im C-Modul fehlend
+==========================================================================================
+
+Quelle: Namensvergleich dir(posix) (PC) gegen die Strings in build-wii/Modules/posixmodule.o.
+Nicht auf der Wii ausgeführt.
+Schon per Start-up-Patch (Python/pylifecycle.c, Modules/_wii_proc.py) nachgerüstet:
+getppid, kill, waitpid, wait, execv/execve/execvp, spawn*, umask, uname, system,
+putenv, unsetenv, cpu_count.
+
+Legende "Emulierbar":
+  ✅ einfach, Shim oder fester Wert
+  🟡 mit Aufwand oder nur teilweise
+  ❌ nicht sinnvoll oder nicht möglich
+
+
+📁 DATEIEN UND DESKRIPTOREN
+---------------------------
+
+| Name                                                  | Was ist das                          | Emulierbar | Wie                                                                  |
+|-------------------------------------------------------|--------------------------------------|------------|----------------------------------------------------------------------|
+| pipe, pipe2                                           | anonyme Pipe, gibt zwei fds zurück   | 🟡         | Ringpuffer als libsysbase-devoptab-Gerät; select braucht extra Shim  |
+| dup                                                   | fd duplizieren                       | 🟡         | libsysbase hat kein dup; eigene fd-Tabelle oder Gerät nötig          |
+| pread, pwrite                                         | lesen/schreiben an Offset            | ✅         | lseek + read/write + lseek zurück (nicht thread-sicher)              |
+| readv, writev, preadv, pwritev                        | gesammelt lesen/schreiben            | ✅         | Schleife über read/write                                             |
+| sendfile                                              | Datei -> fd kopieren                 | ✅         | Kopierschleife                                                       |
+| copy_file_range                                       | Kernel-Kopie                         | ✅         | Kopierschleife                                                       |
+| splice                                                | Kernel-Kopie zwischen fds            | ❌         | -                                                                    |
+| lockf                                                 | Dateisperre                          | ✅         | No-op                                                                |
+| posix_fadvise                                         | Zugriffs-Hinweis                     | ✅         | No-op                                                                |
+| posix_fallocate                                       | Platz reservieren                    | ✅         | ftruncate oder Nullen schreiben                                      |
+| sync                                                  | alles auf Platte schreiben           | ✅         | fsync auf offenen Dateien, sonst No-op                               |
+| fstatvfs, statvfs                                     | Dateisystem-Größe/frei               | 🟡         | libfat kann es teils, sonst Näherung                                 |
+| mkfifo, mknod                                         | Spezialdateien                       | ❌         | FAT kennt das nicht                                                  |
+| major, minor, makedev                                 | Gerätenummern                        | ✅         | reine Rechnung                                                       |
+| get_terminal_size                                     | Terminalgröße                        | ✅         | aus wiitools (Spalten/Zeilen)                                        |
+| ttyname, ctermid, login_tty                           | Terminalname                         | ✅         | feste Strings                                                        |
+| openpty, forkpty, posix_openpt, grantpt, unlockpt, ptsname | Pseudo-Terminal                 | ❌         | -                                                                    |
+| tcgetpgrp, tcsetpgrp                                  | Terminal-Vordergrundgruppe           | ✅         | eigene Pid zurückgeben                                               |
+
+
+👤 BENUTZER, GRUPPEN, RECHTE
+----------------------------
+
+| Name                                                                                  | Was ist das                | Emulierbar | Wie                                       |
+|---------------------------------------------------------------------------------------|----------------------------|------------|-------------------------------------------|
+| getuid, geteuid, getgid, getegid                                                      | Benutzer-/Gruppen-ID       | ✅         | fester Wert 0                             |
+| getresuid, getresgid, getgroups, getgrouplist                                         | weitere IDs                | ✅         | feste Werte / leere Liste                 |
+| getlogin                                                                              | Login-Name                 | ✅         | fester String                             |
+| setuid, setgid, seteuid, setegid, setreuid, setregid, setresuid, setresgid, initgroups | IDs ändern                | ✅         | No-op oder PermissionError                |
+| chown, fchown, lchown                                                                 | Besitzer ändern            | ✅         | No-op (FAT hat keinen)                    |
+| nice, getpriority, setpriority                                                        | Prozess-Priorität          | 🟡         | auf LWP-Priorität des Threads abbilden    |
+| umask                                                                                 | Rechtemaske                | ✅         | schon per Patch da                        |
+
+
+🔀 PROZESSGRUPPEN, SESSIONS, WARTEN
+-----------------------------------
+
+| Name                                                        | Was ist das                  | Emulierbar | Wie                                  |
+|-------------------------------------------------------------|------------------------------|------------|--------------------------------------|
+| getpgid, getpgrp, getsid                                    | Gruppe/Session abfragen      | ✅         | eigene Pid zurückgeben               |
+| setpgid, setpgrp, setsid                                    | Gruppe/Session setzen        | ✅         | No-op / Pid zurück                   |
+| killpg                                                      | Signal an Gruppe             | 🟡         | auf os.kill abbilden                 |
+| wait3, wait4                                                | wait mit Ressourcen-Info     | ✅         | auf waitpid, rusage mit Nullen       |
+| waitid, waitid_result                                       | wait mit Optionen            | 🟡         | auf waitpid aufbauen                 |
+| WCONTINUED, WCOREDUMP, WEXITED, WIFCONTINUED, WNOWAIT, WSTOPPED | Wait-Flags und -Makros   | ✅         | Konstanten / Formeln                 |
+
+
+🚀 PROZESSE STARTEN UND SCHEDULER
+---------------------------------
+
+| Name                                                                                           | Was ist das               | Emulierbar | Wie                                        |
+|------------------------------------------------------------------------------------------------|---------------------------|------------|--------------------------------------------|
+| posix_spawn, posix_spawnp                                                                      | Prozess starten           | ✅         | auf spawnv/Process-Layer abbilden          |
+| POSIX_SPAWN_CLOSE, POSIX_SPAWN_CLOSEFROM, POSIX_SPAWN_DUP2, POSIX_SPAWN_OPEN                   | Konstanten dazu           | ✅         | -                                          |
+| sched_getparam, sched_setparam, sched_getscheduler, sched_setscheduler, sched_param            | Scheduler-Parameter       | 🟡         | Werte erfinden, Setzen als No-op           |
+| sched_get_priority_max, sched_get_priority_min, sched_rr_get_interval                          | Scheduler-Grenzen         | 🟡         | feste Werte                                |
+| sched_getaffinity, sched_setaffinity                                                           | CPU-Affinität             | 🟡         | {0} zurückgeben, Setzen No-op              |
+| unshare, setns, pidfd_open, PIDFD_NONBLOCK, P_PIDFD, P_ALL, P_PID, P_PGID                      | Namespaces / pidfd        | ❌         | Linux-spezifisch                           |
+| CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWTIME, CLONE_NEWUSER, CLONE_NEWUTS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM | clone-Flags | ❌ | Linux-spezifisch |
+
+
+🖥️ SYSTEM-INFORMATIONEN
+------------------------
+
+| Name                                 | Was ist das                              | Emulierbar | Wie                                                  |
+|--------------------------------------|------------------------------------------|------------|------------------------------------------------------|
+| sysconf, sysconf_names               | Systemkonstanten (Seitengröße, CPUs ...) | ✅         | kleine Tabelle (PAGE_SIZE=4096, NPROCESSORS_ONLN=1)  |
+| confstr, confstr_names               | String-Konstanten                        | ✅         | feste Werte                                          |
+| getloadavg                           | Systemlast                               | ✅         | (0.0, 0.0, 0.0) oder aus Thread-Zahl geschätzt       |
+| getrandom, GRND_NONBLOCK, GRND_RANDOM | Zufallsbytes                            | 🟡         | aus dem vorhandenen urandom-Weg                      |
+| uname                                | Systemname                               | ✅         | schon per Patch da                                   |
+
+
+🐧 LINUX-SPEZIFISCH (auf der Wii kaum sinnvoll)
+-----------------------------------------------
+
+| Name                                                                                          | Was ist das               | Emulierbar | Wie                                  |
+|-----------------------------------------------------------------------------------------------|---------------------------|------------|--------------------------------------|
+| eventfd, eventfd_read, eventfd_write, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE                | Ereignis-fd               | 🟡         | übers Pipe-Gerät, falls es das gäbe  |
+| timerfd_create, timerfd_gettime, timerfd_gettime_ns, timerfd_settime, timerfd_settime_ns, TFD_CLOEXEC, TFD_NONBLOCK, TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET | Timer-fd | ❌ | - |
+| memfd_create, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_HUGETLB, MFD_HUGE_*                         | anonyme Datei im RAM      | 🟡         | tmpfile / RAM-Gerät, wenig Nutzen    |
+| getxattr, setxattr, listxattr, removexattr, XATTR_CREATE, XATTR_REPLACE, XATTR_SIZE_MAX       | erweiterte Attribute      | ❌         | -                                    |
+| RWF_APPEND, RWF_DSYNC, RWF_HIPRI, RWF_NOWAIT, RWF_SYNC, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK | Flags zu preadv/pwritev/splice | ✅ | Konstanten, ohne Funktion |
+
+
+🔢 KONSTANTEN (reine Zahlen)
+----------------------------
+
+| Gruppe                                                                                                   | Was ist das                    | Emulierbar | Wie                                  |
+|----------------------------------------------------------------------------------------------------------|--------------------------------|------------|--------------------------------------|
+| EX_CANTCREAT, EX_CONFIG, EX_DATAERR, EX_IOERR, EX_NOHOST, EX_NOINPUT, EX_NOPERM, EX_NOUSER, EX_OSERR, EX_OSFILE, EX_PROTOCOL, EX_SOFTWARE, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE | sysexits.h-Exit-Codes | ✅ | feste Zahlen |
+| PRIO_PGRP, PRIO_PROCESS, PRIO_USER                                                                       | Prioritäts-Ziele               | ✅         | feste Zahlen                         |
+| ST_APPEND, ST_MANDLOCK, ST_NOATIME, ST_NODEV, ST_NODIRATIME, ST_NOEXEC, ST_RELATIME, ST_SYNCHRONOUS, ST_WRITE | statvfs-Flags             | ✅         | feste Zahlen                         |
+| CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED                              | waitid-Codes                   | ✅         | feste Zahlen                         |
+| POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED | fadvise-Hinweise | ✅ | feste Zahlen |
+| O_ASYNC, O_FSYNC, O_NDELAY, O_LARGEFILE                                                                  | open-Flags                     | ✅         | gleichsetzen mit vorhandenen Flags   |
+| O_NOATIME, O_PATH, O_TMPFILE                                                                             | open-Flags                     | ❌         | ohne Wirkung                         |
+| RTLD_DEEPBIND, RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NODELETE, RTLD_NOLOAD, RTLD_NOW                  | dlopen-Flags                   | ✅         | aus dem eigenen dlopen               |
+
+
+⭐ RANGFOLGE NACH NUTZEN
+------------------------
+
+| Stufe | Inhalt                                                                                         | Aufwand                                      |
+|-------|------------------------------------------------------------------------------------------------|----------------------------------------------|
+| 1     | pipe / dup: wichtigste Lücke (subprocess, asyncio, multiprocessing)                            | 🟡 groß                                       |
+| 2     | Einfache Shims: getuid & Co., get_terminal_size, sysconf, pread/pwrite, wait3/wait4, killpg, Konstanten | ✅ wenige Zeilen im Start-up-Patch oder _wii_proc.py |
+| 3     | Linux-Kram ohne Wii-Entsprechung                                                               | ❌ lohnt sich nicht                           |

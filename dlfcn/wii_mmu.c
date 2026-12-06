@@ -22,6 +22,7 @@ int wii_mmu_current(void) { return -ENOSYS; }
 void *wii_mmu_self(void) { return 0; }
 void wii_mmu_refresh(void) {}
 int wii_mmu_reap(void *thread) { (void)thread; return -ENOSYS; }
+int wii_mmu_suspend_threads(int id, void *except_thr) { (void)id; (void)except_thr; return -ENOSYS; }
 int wii_mmu_rw(int id, unsigned off, void *buf, unsigned n, int write)
 { (void)id; (void)off; (void)buf; (void)n; (void)write; return -ENOSYS; }
 int wii_mmu_cow_enforced(void) { return -ENOSYS; }
@@ -630,6 +631,29 @@ int wii_mmu_current(void)
 void *wii_mmu_self(void) { return KThreadGetSelf(); }
 
 void wii_mmu_refresh(void) { if (g_active) install_cb(); }
+
+/* Stops every thread attached to space `id` (except `except_thr`) for good: each one is
+ * suspended and forgotten, so it never runs again and no longer keeps the space busy.
+ * The threads' own memory (stacks, KThread) is NOT freed.  Returns how many were stopped. */
+int wii_mmu_suspend_threads(int id, void *except_thr)
+{
+    int i, n = 0;
+    uint32_t lvl;
+    if (!get(id)) return -EINVAL;
+    for (i = 0; i < MAX_THREADS; i++) {
+        KThread *t;
+        _CPU_ISR_Disable(lvl);
+        t = (g_tmap[i].thr && g_tmap[i].space == id && (void *)g_tmap[i].thr != except_thr)
+            ? g_tmap[i].thr : NULL;
+        if (t) {
+            g_tmap[i].thr = NULL;
+            g_spaces[id].attached--;
+        }
+        _CPU_ISR_Restore(lvl);
+        if (t) { KThreadSuspend(t); n++; }
+    }
+    return n;
+}
 
 int wii_mmu_reap(void *thread)
 {

@@ -5916,6 +5916,45 @@ static PyObject* wt_mmu_ea_write(PyObject *self, PyObject *args)
     return PyLong_FromSsize_t(written);
 }
 
+/* ---- environment (newlib has setenv/unsetenv, but pyconfig has no HAVE_PUTENV) ------ */
+/* putenv(key, value): set a libc environment variable (os.putenv is built on it). */
+static PyObject* wt_putenv(PyObject *self, PyObject *args)
+{
+    const char *key, *val;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "etet:putenv", Py_FileSystemDefaultEncoding, &key,
+                          Py_FileSystemDefaultEncoding, &val))
+        return NULL;
+    int bad = (key[0] == '\0' || strchr(key, '=') != NULL);
+    int rc = bad ? -1 : setenv(key, val, 1);
+    PyMem_Free((void*)key);
+    PyMem_Free((void*)val);
+    if (rc != 0) {
+        if (bad) PyErr_SetString(PyExc_ValueError, "illegal environment variable name");
+        else PyErr_SetFromErrno(PyExc_OSError);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+/* unsetenv(key): remove a libc environment variable. */
+static PyObject* wt_unsetenv(PyObject *self, PyObject *args)
+{
+    const char *key;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "et:unsetenv", Py_FileSystemDefaultEncoding, &key))
+        return NULL;
+    int bad = (key[0] == '\0' || strchr(key, '=') != NULL);
+    int rc = bad ? -1 : unsetenv(key);
+    PyMem_Free((void*)key);
+    if (rc != 0) {
+        if (bad) PyErr_SetString(PyExc_ValueError, "illegal environment variable name");
+        else PyErr_SetFromErrno(PyExc_OSError);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 /* ---- real fork() (dlfcn/wii_fork.c) ---------------------------------------------- */
 static PyObject* wt_fork_available(PyObject *self, PyObject *args)
 {
@@ -5932,11 +5971,11 @@ static PyObject* wt_fork_ids(PyObject *self, PyObject *args)
 /* fork_wait(pid, nohang=False) -> (pid, wait_status) | (0, 0) | None (no such child) */
 static PyObject* wt_fork_wait(PyObject *self, PyObject *args)
 {
-    int pid, nohang = 0, rc, st = 0;
+    int pid, nohang = 0, rc, st = 0, sig = 0;
     (void)self;
     if (!PyArg_ParseTuple(args, "i|p:fork_wait", &pid, &nohang)) return NULL;
     for (;;) {
-        rc = wii_proc_wait(pid, &st);
+        rc = wii_proc_wait_ex(pid, &st, &sig);
         if (rc != 0 || nohang) break;
         Py_BEGIN_ALLOW_THREADS
         usleep(2000);
@@ -5945,7 +5984,20 @@ static PyObject* wt_fork_wait(PyObject *self, PyObject *args)
     }
     if (rc == -ECHILD) Py_RETURN_NONE;
     if (rc < 0) return wt_mmu_err(rc);
-    return Py_BuildValue("(ii)", rc, rc ? (st & 0xff) << 8 : 0);
+    /* POSIX wait status: exit code in bits 8..15, or the terminating signal in bits 0..6 */
+    return Py_BuildValue("(ii)", rc, !rc ? 0 : sig ? (sig & 0x7f) : (st & 0xff) << 8);
+}
+
+/* fork_kill(pid, sig) -> True | None (not a forked process of this program) */
+static PyObject* wt_fork_kill(PyObject *self, PyObject *args)
+{
+    int pid, sig, rc;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "ii:fork_kill", &pid, &sig)) return NULL;
+    rc = wii_proc_kill(pid, sig);
+    if (rc == -ESRCH) Py_RETURN_NONE;
+    if (rc < 0) return wt_mmu_err(rc);
+    Py_RETURN_TRUE;
 }
 
 static PyObject* wt_fork_stats(PyObject *self, PyObject *args)
@@ -6073,9 +6125,12 @@ static PyMethodDef wiitools_methods[] = {
     {"mmu_read", wt_mmu_read, METH_VARARGS, "mmu_read(id, offset, n) -> bytes : read a space through its physical frames (any thread)"},
     {"mmu_write", wt_mmu_write, METH_VARARGS, "mmu_write(id, offset, data) -> int : write a space through its physical frames (any thread)"},
     {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
+    {"putenv", wt_putenv, METH_VARARGS, "putenv(key, value) : set a libc environment variable (used for os.putenv)"},
+    {"unsetenv", wt_unsetenv, METH_VARARGS, "unsetenv(key) : remove a libc environment variable (used for os.unsetenv)"},
     {"fork_available", wt_fork_available, METH_NOARGS, "fork_available() -> bool : this program was started as an emulated process (real os.fork possible)"},
     {"fork_ids", wt_fork_ids, METH_NOARGS, "fork_ids() -> (pid, ppid) of the calling process (the program is pid 1)"},
     {"fork_wait", wt_fork_wait, METH_VARARGS, "fork_wait(pid, nohang=False) -> (pid, status) | (0, 0) | None : reap a forked child (pid -1 = any); None if the caller has no such child"},
+    {"fork_kill", wt_fork_kill, METH_VARARGS, "fork_kill(pid, sig) -> True | None : signal a forked process (0 = exists?, SIGKILL = stop it now); None if pid is not a forked process"},
     {"fork_stats", wt_fork_stats, METH_NOARGS, "fork_stats() -> (cow_breaks, demand_faults, frames_total, frames_live)"},
     {"heap_info", wt_heap_info, METH_NOARGS, "heap_info() -> (in_use, free) bytes of the private heap of this process ((0, 0) without one)"},
     {"mmu_ea_write", wt_mmu_ea_write, METH_VARARGS, "mmu_ea_write(offset, data) -> int : write through the effective address (calling thread's view)"},

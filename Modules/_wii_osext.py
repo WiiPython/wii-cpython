@@ -1,0 +1,358 @@
+"""os functions and constants that the Wii's posixmodule lacks, emulated in Python.
+
+Shipped to {dev}:/python/lib/.  The start-up patch (Python/pylifecycle.c) gives `os` a
+module-level __getattr__ that looks a missing name up in EXPORTS and caches it in `os`,
+so this file is only imported when something asks for one of these names.
+
+What is NOT emulated (no sensible meaning on the Wii): pipe/dup, pseudo terminals,
+namespaces, eventfd/timerfd/memfd, xattr, mkfifo/mknod, splice, statvfs, sched_*, nice.
+"""
+import os
+import _thread
+
+_seek_lock = _thread.allocate_lock()
+
+# ---- constants (Linux values) -----------------------------------------------------
+EXPORTS = {
+    # sysexits.h
+    'EX_USAGE': 64, 'EX_DATAERR': 65, 'EX_NOINPUT': 66, 'EX_NOUSER': 67, 'EX_NOHOST': 68,
+    'EX_UNAVAILABLE': 69, 'EX_SOFTWARE': 70, 'EX_OSERR': 71, 'EX_OSFILE': 72,
+    'EX_CANTCREAT': 73, 'EX_IOERR': 74, 'EX_TEMPFAIL': 75, 'EX_PROTOCOL': 76,
+    'EX_NOPERM': 77, 'EX_CONFIG': 78,
+    # getpriority()
+    'PRIO_PROCESS': 0, 'PRIO_PGRP': 1, 'PRIO_USER': 2,
+    # statvfs flags
+    'ST_NODEV': 4, 'ST_NOEXEC': 8, 'ST_SYNCHRONOUS': 16, 'ST_MANDLOCK': 64,
+    'ST_WRITE': 128, 'ST_APPEND': 256, 'ST_NOATIME': 1024, 'ST_NODIRATIME': 2048,
+    'ST_RELATIME': 4096,
+    # waitid() codes
+    'CLD_EXITED': 1, 'CLD_KILLED': 2, 'CLD_DUMPED': 3, 'CLD_TRAPPED': 4, 'CLD_STOPPED': 5,
+    'CLD_CONTINUED': 6,
+    # posix_fadvise()
+    'POSIX_FADV_NORMAL': 0, 'POSIX_FADV_RANDOM': 1, 'POSIX_FADV_SEQUENTIAL': 2,
+    'POSIX_FADV_WILLNEED': 3, 'POSIX_FADV_DONTNEED': 4, 'POSIX_FADV_NOREUSE': 5,
+    # preadv()/pwritev()/splice() flags
+    'RWF_HIPRI': 1, 'RWF_DSYNC': 2, 'RWF_SYNC': 4, 'RWF_NOWAIT': 8, 'RWF_APPEND': 16,
+    'SPLICE_F_MOVE': 1, 'SPLICE_F_NONBLOCK': 2, 'SPLICE_F_MORE': 4,
+    # dlopen() flags
+    'RTLD_LAZY': 1, 'RTLD_NOW': 2, 'RTLD_NOLOAD': 4, 'RTLD_DEEPBIND': 8,
+    'RTLD_LOCAL': 0, 'RTLD_GLOBAL': 0x100, 'RTLD_NODELETE': 0x1000,
+    # posix_spawn() file actions
+    'POSIX_SPAWN_OPEN': 0, 'POSIX_SPAWN_CLOSE': 1, 'POSIX_SPAWN_DUP2': 2,
+    'POSIX_SPAWN_CLOSEFROM': 3,
+    # wait flags
+    'WSTOPPED': 2, 'WEXITED': 4, 'WCONTINUED': 8, 'WNOWAIT': 0x01000000,
+    # open() flags that mean nothing on FAT
+    'O_ASYNC': 0x2000, 'O_LARGEFILE': 0,
+}
+EXPORTS['O_NDELAY'] = getattr(os, 'O_NONBLOCK', 0x4000)
+EXPORTS['O_FSYNC'] = getattr(os, 'O_SYNC', 0x101000)
+
+
+def _export(func):
+    EXPORTS[func.__name__] = func
+    return func
+
+
+# The Wii has no users: report the same non-root user everywhere (a root uid would make
+# pip print "Running pip as the 'root' user ...").
+_UID = 1000
+_GID = 1000
+
+
+@_export
+def getuid(): return _UID
+@_export
+def geteuid(): return _UID
+@_export
+def getgid(): return _GID
+@_export
+def getegid(): return _GID
+@_export
+def getresuid(): return (_UID, _UID, _UID)
+@_export
+def getresgid(): return (_GID, _GID, _GID)
+@_export
+def getgroups(): return [_GID]
+@_export
+def getgrouplist(user, group, /): return [group]
+@_export
+def getlogin(): return 'wii'
+
+
+def _noop_id(name):
+    def f(*args, **kwargs):
+        return None
+    f.__name__ = f.__qualname__ = name
+    return f
+
+
+for _n in ('setuid', 'setgid', 'seteuid', 'setegid', 'setreuid', 'setregid',
+           'setresuid', 'setresgid', 'initgroups', 'setpgid', 'setpgrp', 'tcsetpgrp',
+           'posix_fadvise', 'lockf', 'login_tty', 'sync'):
+    EXPORTS[_n] = _noop_id(_n)
+
+
+@_export
+def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+    # FAT has no owners: only check that the path exists.
+    os.stat(path, follow_symlinks=follow_symlinks)
+
+
+@_export
+def lchown(path, uid, gid):
+    os.lstat(path)
+
+
+@_export
+def fchown(fd, uid, gid):
+    os.fstat(fd)
+
+
+# ---- process groups / sessions ----------------------------------------------------
+@_export
+def getpgid(pid):
+    return pid if pid else os.getpid()
+
+
+@_export
+def getsid(pid):
+    return pid if pid else os.getpid()
+
+
+@_export
+def getpgrp():
+    return os.getpid()
+
+
+@_export
+def setsid():
+    return os.getpid()
+
+
+@_export
+def tcgetpgrp(fd):
+    return os.getpid()
+
+
+# ---- wait3 / wait4 / wait macros --------------------------------------------------
+def _rusage():
+    try:
+        import resource
+        return resource.struct_rusage((0.0, 0.0) + (0,) * 14)
+    except Exception:
+        return (0.0, 0.0) + (0,) * 14
+
+
+@_export
+def wait4(pid, options):
+    r, st = os.waitpid(pid, options)
+    return r, st, _rusage()
+
+
+@_export
+def wait3(options):
+    r, st = os.waitpid(-1, options)
+    return r, st, _rusage()
+
+
+@_export
+def WCOREDUMP(status):
+    return bool(status & 0x80)
+
+
+@_export
+def WIFCONTINUED(status):
+    return status == 0xffff
+
+
+# ---- positioned and vectored I/O --------------------------------------------------
+@_export
+def pread(fd, length, offset, /):
+    with _seek_lock:
+        old = os.lseek(fd, 0, 1)
+        try:
+            os.lseek(fd, offset, 0)
+            return os.read(fd, length)
+        finally:
+            os.lseek(fd, old, 0)
+
+
+@_export
+def pwrite(fd, data, offset, /):
+    with _seek_lock:
+        old = os.lseek(fd, 0, 1)
+        try:
+            os.lseek(fd, offset, 0)
+            return os.write(fd, data)
+        finally:
+            os.lseek(fd, old, 0)
+
+
+@_export
+def readv(fd, buffers, /):
+    total = 0
+    for buf in buffers:
+        mv = memoryview(buf).cast('B')
+        data = os.read(fd, len(mv))
+        mv[:len(data)] = data
+        total += len(data)
+        if len(data) < len(mv):
+            break
+    return total
+
+
+@_export
+def writev(fd, buffers, /):
+    total = 0
+    for buf in buffers:
+        mv = memoryview(buf).cast('B')
+        n = os.write(fd, mv)
+        total += n
+        if n < len(mv):
+            break
+    return total
+
+
+@_export
+def preadv(fd, buffers, offset, flags=0, /):
+    with _seek_lock:
+        old = os.lseek(fd, 0, 1)
+        try:
+            os.lseek(fd, offset, 0)
+            return readv(fd, buffers)
+        finally:
+            os.lseek(fd, old, 0)
+
+
+@_export
+def pwritev(fd, buffers, offset, flags=0, /):
+    with _seek_lock:
+        old = os.lseek(fd, 0, 1)
+        try:
+            os.lseek(fd, offset, 0)
+            return writev(fd, buffers)
+        finally:
+            os.lseek(fd, old, 0)
+
+
+def _copy(out_fd, in_fd, count, off_in, off_out):
+    """Copy up to `count` bytes; an offset of None means the descriptor's own position."""
+    done = 0
+    while done < count:
+        n = min(65536, count - done)
+        data = pread(in_fd, n, off_in + done) if off_in is not None else os.read(in_fd, n)
+        if not data:
+            break
+        view = memoryview(data)
+        pos = 0
+        while pos < len(view):
+            if off_out is not None:
+                w = pwrite(out_fd, view[pos:], off_out + done + pos)
+            else:
+                w = os.write(out_fd, view[pos:])
+            if w <= 0:
+                return done + pos
+            pos += w
+        done += len(data)
+    return done
+
+
+@_export
+def sendfile(out_fd, in_fd, offset, count, headers=(), trailers=(), flags=0):
+    return _copy(out_fd, in_fd, count, offset, None)
+
+
+@_export
+def copy_file_range(src, dst, count, offset_src=None, offset_dst=None):
+    return _copy(dst, src, count, offset_src, offset_dst)
+
+
+@_export
+def posix_fallocate(fd, offset, length, /):
+    need = offset + length
+    if os.fstat(fd).st_size < need:
+        os.ftruncate(fd, need)
+
+
+# ---- device numbers (Linux encoding) ----------------------------------------------
+@_export
+def major(device, /):
+    return ((device >> 8) & 0xfff) | ((device >> 32) & ~0xfff)
+
+
+@_export
+def minor(device, /):
+    return (device & 0xff) | ((device >> 12) & ~0xff)
+
+
+@_export
+def makedev(major, minor, /):
+    return (((major & 0xfff) << 8) | ((major & ~0xfff) << 32)
+            | (minor & 0xff) | ((minor & ~0xff) << 12))
+
+
+# ---- terminal ---------------------------------------------------------------------
+@_export
+def get_terminal_size(fd=1, /):
+    try:
+        import wiitools
+        cols, rows = wiitools.CON_GetMetrics()
+    except Exception:
+        cols = rows = 0
+    if cols <= 0 or rows <= 0:
+        cols, rows = 80, 30
+    return os.terminal_size((cols, rows))
+
+
+@_export
+def ttyname(fd, /):
+    if 0 <= fd <= 2:
+        return '/dev/tty'
+    raise OSError(25, 'Inappropriate ioctl for device')
+
+
+@_export
+def ctermid():
+    return '/dev/tty'
+
+
+# ---- system information -----------------------------------------------------------
+@_export
+def getloadavg():
+    return (0.0, 0.0, 0.0)
+
+
+EXPORTS['confstr_names'] = {'CS_PATH': 0}
+
+
+@_export
+def confstr(name, /):
+    if name in ('CS_PATH', 0):
+        return '/bin:/usr/bin'
+    raise ValueError('unrecognized configuration name')
+
+
+# ---- spawning ---------------------------------------------------------------------
+def _spawn(search, path, argv, env, file_actions, setpgroup, resetids, setsid,
+           setsigmask, setsigdef, scheduler):
+    if file_actions:
+        raise NotImplementedError('posix_spawn file_actions are not supported on the Wii')
+    if env is None:
+        env = os.environ
+    fn = os.spawnvpe if search else os.spawnve
+    return fn(os.P_NOWAIT, path, argv, env)
+
+
+@_export
+def posix_spawn(path, argv, env, /, *, file_actions=None, setpgroup=None, resetids=False,
+                setsid=False, setsigmask=(), setsigdef=(), scheduler=None):
+    return _spawn(False, path, argv, env, file_actions, setpgroup, resetids, setsid,
+                  setsigmask, setsigdef, scheduler)
+
+
+@_export
+def posix_spawnp(path, argv, env, /, *, file_actions=None, setpgroup=None, resetids=False,
+                 setsid=False, setsigmask=(), setsigdef=(), scheduler=None):
+    return _spawn(True, path, argv, env, file_actions, setpgroup, resetids, setsid,
+                  setsigmask, setsigdef, scheduler)

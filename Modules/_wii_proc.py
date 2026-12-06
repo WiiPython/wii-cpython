@@ -443,6 +443,15 @@ def os_kill(pid, sig):
         return
     if pid <= 0:
         raise OSError(errno.ENOSYS, "process groups are not supported on the Wii")
+    global _wt
+    try:                                   # children made by the real os.fork()
+        if _wt is None:
+            import wiitools
+            _wt = wiitools
+        if _wt.fork_available() and _wt.fork_kill(pid, sig):
+            return
+    except AttributeError:
+        pass
     p = _find_proc(pid)
     if p is None or p._waited:
         raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))

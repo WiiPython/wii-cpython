@@ -834,6 +834,7 @@ SO_PY_TARGETS := \
     $(SO_OUT_DIR)/_hashlib.py \
     $(SO_OUT_DIR)/mmap.py \
     $(SO_OUT_DIR)/_wii_proc.py \
+    $(SO_OUT_DIR)/_wii_osext.py \
     $(SO_OUT_DIR)/wiipath.py
 
 so-modules: $(SO_TARGETS) $(SO_PY_TARGETS) bin-modules
@@ -974,6 +975,12 @@ $(SO_OUT_DIR)/mmap.py: $(MAKEFILE_DIR)Modules/mmap_wii.py
 
 # Wii process layer (subprocess/os.system emulation, see the module docstring)
 $(SO_OUT_DIR)/_wii_proc.py: $(MAKEFILE_DIR)Modules/_wii_proc.py
+	@mkdir -p $(SO_OUT_DIR)
+	cp $< $@
+
+# os functions/constants the Wii's posixmodule lacks (getuid, pread, sendfile, ...),
+# loaded lazily through os.__getattr__, see Modules/_wii_osext.py
+$(SO_OUT_DIR)/_wii_osext.py: $(MAKEFILE_DIR)Modules/_wii_osext.py
 	@mkdir -p $(SO_OUT_DIR)
 	cp $< $@
 

@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <signal.h>
 #include "wii_mmu.h"
 #include "wii_fork.h"
 
@@ -46,6 +47,11 @@ int wii_proc_ppid(void) { return 0; }
 int wii_proc_is_child(void) { return 0; }
 int wii_proc_fork(void) { return -ENOSYS; }
 int wii_proc_wait(int pid, int *status) { (void)pid; (void)status; return -ECHILD; }
+int wii_proc_wait_ex(int pid, int *status, int *termsig) { (void)pid; (void)status; (void)termsig; return -ECHILD; }
+int wii_proc_kill(int pid, int sig) { (void)pid; (void)sig; return -ESRCH; }
+int wii_proc_take_signal(void) { return 0; }
+int wii_proc_is_dead(void) { return 0; }
+void wii_proc_die(int sig) { (void)sig; }
 void wii_proc_exit(int status) { (void)status; }
 void wii_fork_set_hooks(void (*a)(void), void (*b)(void), void (*c)(void)) { (void)a; (void)b; (void)c; }
 int wii_proc_nchildren(void) { return 0; }
@@ -74,7 +80,10 @@ typedef struct {
     uint8_t *stack;                     /* malloc'd block with the copied stack (children) */
     uint32_t stack_hi;                  /* top of that stack (0 = the thread's own stack)  */
     long delta;                         /* child stack address - parent stack address      */
-    int status;
+    int status;                         /* exit status 0..255                              */
+    int term_sig;                       /* != 0: ended by this signal                      */
+    volatile int pending_sig;           /* signal waiting for the process's watcher thread */
+    int killed;                         /* main thread was suspended, must not be joined   */
     jmp_buf jb;                         /* relocated context of the forking thread         */
 } proc_t;
 
@@ -233,14 +242,85 @@ void wii_proc_exit(int status)
 {
     proc_t *me = cur();
     if (!me || me->pid == 1) return;   /* process 1: the caller ends the whole program */
+    int is_main = wii_mmu_self() == me->kthr;
     me->status = status & 0xff;
+    /* A process that ends takes all its other threads with it (watcher, Python threads). */
+    wii_mmu_suspend_threads(me->space, wii_mmu_self());
+    me->killed = !is_main;
     me->zombie = 1;
-    /* No detach: this thread still runs on the copied stack and uses the private heap. */
+    /* The main thread does not detach: it still runs on the copied stack and uses the
+     * private heap (wii_proc_wait reaps it).  Any other thread runs on a shared stack. */
+    if (!is_main) wii_mmu_detach();
     KThreadExit(status);
     for (;;) ;
 }
 
+/* The process ends "by signal sig" (default action of a terminating signal). */
+void wii_proc_die(int sig)
+{
+    proc_t *me = cur();
+    int is_main;
+    if (!me || me->pid == 1) return;
+    is_main = wii_mmu_self() == me->kthr;
+    me->term_sig = sig;
+    wii_mmu_suspend_threads(me->space, wii_mmu_self());
+    me->killed = !is_main;
+    me->zombie = 1;
+    if (!is_main) wii_mmu_detach();
+    KThreadExit(sig);
+    for (;;) ;
+}
+
+/* kill(): 0 = only check that the process exists, SIGKILL = stop all its threads for
+ * good (they may hold libc locks: the process just vanishes, like a real SIGKILL but
+ * without the kernel releasing those locks), other signals are left for the process's
+ * watcher thread (Python/pystate.c) that runs its Python handler or applies the
+ * default action. */
+int wii_proc_kill(int pid, int sig)
+{
+    proc_t *p = NULL, *me = cur();
+    int i;
+    for (i = 1; i < MAXP; i++)
+        if (g_procs[i].used && g_procs[i].pid == pid) { p = &g_procs[i]; break; }
+    if (!p) return -ESRCH;
+    if (p == me) return -EINVAL;               /* the caller handles its own pid */
+    if (sig == 0 || p->zombie) return 0;
+    if (sig == SIGKILL) {
+        wii_mmu_suspend_threads(p->space, NULL);
+        p->term_sig = SIGKILL;
+        p->killed = 1;
+        p->zombie = 1;
+        return 0;
+    }
+    p->pending_sig = sig;
+    return 0;
+}
+
+/* 1 once the calling process has ended or was killed (its leftover threads must stop). */
+int wii_proc_is_dead(void)
+{
+    proc_t *me = cur();
+    return me && me->zombie;
+}
+
+/* For the watcher thread: the signal sent to the calling process (and forget it). */
+int wii_proc_take_signal(void)
+{
+    proc_t *me = cur();
+    int s;
+    if (!me) return 0;
+    s = me->pending_sig;
+    me->pending_sig = 0;
+    return s;
+}
+
 int wii_proc_wait(int pid, int *status)
+{
+    int sig = 0;
+    return wii_proc_wait_ex(pid, status, &sig);
+}
+
+int wii_proc_wait_ex(int pid, int *status, int *termsig)
 {
     proc_t *me = cur();
     int i, any = 0;
@@ -252,7 +332,7 @@ int wii_proc_wait(int pid, int *status)
         if (pid > 0 && p->pid != pid) continue;
         any = 1;
         if (!p->zombie) continue;
-        LWP_JoinThread(p->lwp, NULL);
+        if (!p->killed) LWP_JoinThread(p->lwp, NULL);   /* a suspended thread never ends */
         wii_mmu_reap(p->kthr);
         /* the thread is gone, but threads of its own (Python threads) may still detach */
         for (tries = 0; tries < 1000 && (frc = wii_mmu_space_free(p->space)) == -EBUSY; tries++) {
@@ -263,6 +343,7 @@ int wii_proc_wait(int pid, int *status)
         free(p->stack);
         rpid = p->pid;
         if (status) *status = p->status;
+        if (termsig) *termsig = p->term_sig;
         p->used = 0;
         return rpid;
     }

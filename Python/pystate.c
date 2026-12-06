@@ -160,6 +160,76 @@ extern long wii_proc_stack_delta(void);
 
 static lwp_t wii_fork_parent_lwp;       // private: written before the copy is made
 
+// ---------------------------------------------------------------------------
+// kill() for forked processes (dlfcn/wii_fork.c: wii_proc_kill).  SIGKILL is done from
+// outside; every other signal is only recorded, and this watcher thread of the child
+// process picks it up: a Python handler is run by the main thread (PyErr_SetInterruptEx),
+// without one the default action applies (SIG_DFL: the process ends "by signal",
+// SIG_IGN and the harmless signals are dropped).
+// ---------------------------------------------------------------------------
+#include <signal.h>
+#include <unistd.h>
+#include "../dlfcn/wii_mmu.h"
+#include "../dlfcn/wii_fork.h"
+
+static void
+wii_fork_deliver(int sig)
+{
+    PyGILState_STATE gs = PyGILState_Ensure();
+    PyObject *mod = PyImport_ImportModule("signal");
+    PyObject *h = mod ? PyObject_CallMethod(mod, "getsignal", "i", sig) : NULL;
+    int action = 0;                     // 0 drop, 1 Python handler, 2 default: die
+    if (h != NULL) {
+        if (PyCallable_Check(h)) {
+            action = 1;
+        }
+        else if (PyLong_Check(h) && PyLong_AsLong(h) == 0) {      // SIG_DFL
+            action = 2;
+            if (sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH) {
+                action = 0;
+            }
+        }
+    }
+    PyErr_Clear();
+    Py_XDECREF(h);
+    Py_XDECREF(mod);
+    if (action == 1) {
+        PyErr_SetInterruptEx(sig);
+    }
+    PyGILState_Release(gs);
+    if (action == 2) {
+        wii_proc_die(sig);              // never returns for a forked process
+    }
+}
+
+static void *
+wii_fork_watcher(void *arg)
+{
+    wii_mmu_attach((int)(intptr_t)arg);
+    for (;;) {
+        // The process may have ended before this thread attached (so nobody could stop
+        // it): then it must go away by itself, or the space could never be freed.
+        if (wii_proc_is_dead()) {
+            wii_mmu_detach();
+            return NULL;
+        }
+        usleep(20000);
+        int sig = wii_proc_take_signal();
+        if (sig != 0) {
+            wii_fork_deliver(sig);
+        }
+    }
+    return NULL;
+}
+
+static void
+wii_fork_start_watcher(void)
+{
+    lwp_t t;
+    LWP_CreateThread(&t, wii_fork_watcher, (void *)(intptr_t)wii_mmu_current(),
+                     NULL, 16384, 64);
+}
+
 static void
 wii_fork_prepare(void)
 {
@@ -201,6 +271,7 @@ wii_fork_child(void)
         }
     }
     _PyThread_wii_after_fork();
+    wii_fork_start_watcher();
 }
 
 void
