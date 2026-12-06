@@ -2581,6 +2581,111 @@ def test_pipe():
     step("fork: killed child", t_kill_child)
 
 
+def test_osext():
+    """os functions the Wii lacks natively (Modules/_wii_osext.py, loaded through os.__getattr__)."""
+    section("os extras (_wii_osext)")
+    import traceback, os, sys, time, signal
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    def t_ids():
+        assert (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) == (1000,) * 4
+        assert os.getgroups() == [1000] and os.getlogin() == "wii"
+        assert os.getpgrp() == os.getpid() == os.getsid(0)
+        os.setuid(0); os.setsid()
+        return "uid %d pid %d" % (os.getuid(), os.getpid())
+    step("ids", t_ids)
+
+    def t_consts():
+        assert os.EX_USAGE == 64 and os.WNOHANG == 1 and os.RTLD_NOW == 2 and os.PRIO_USER == 2
+        assert not hasattr(os, "no_such_thing_xyz")
+        return "constants and a missing name"
+    step("constants", t_consts)
+
+    def t_pread():
+        p = sys.prefix + "/tmp/osext.bin"
+        with open(p, "wb") as f:
+            f.write(bytes(range(200)))
+        fd = os.open(p, os.O_RDWR)
+        assert os.pread(fd, 4, 10) == bytes([10, 11, 12, 13]) and os.lseek(fd, 0, 1) == 0
+        os.pwrite(fd, b"ZZ", 3)
+        a, b = bytearray(2), bytearray(2)
+        assert os.preadv(fd, [a, b], 2) == 4 and bytes(a + b) == b"\x02ZZ\x05"
+        out = os.open(p + ".2", os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        assert os.sendfile(out, fd, 0, 1000) == 200
+        assert os.copy_file_range(fd, out, 50, 100, 0) == 50
+        assert os.pread(out, 3, 0) == os.pread(fd, 3, 100)
+        os.posix_fallocate(out, 0, 500)
+        assert os.fstat(out).st_size == 500
+        os.close(fd); os.close(out)
+        os.remove(p); os.remove(p + ".2")
+        return "pread/pwrite/preadv/sendfile/copy_file_range/posix_fallocate"
+    step("positioned I/O", t_pread)
+
+    def t_term():
+        s = os.get_terminal_size()
+        assert s.columns > 10 and s.lines > 5, s
+        import shutil
+        assert shutil.get_terminal_size().columns == s.columns
+        return "%dx%d" % (s.columns, s.lines)
+    step("get_terminal_size", t_term)
+
+    def t_statvfs():
+        v = os.statvfs(sys.prefix)
+        assert v.f_bsize > 0 and v.f_blocks > 0 and v.f_bfree <= v.f_blocks, v
+        fd = os.open(sys.prefix + "/tmp/osext.v", os.O_RDWR | os.O_CREAT)
+        w = os.fstatvfs(fd)
+        os.close(fd); os.remove(sys.prefix + "/tmp/osext.v")
+        assert w.f_blocks == v.f_blocks
+        return "%d MB total, %d MB free" % (v.f_blocks * v.f_frsize >> 20, v.f_bavail * v.f_frsize >> 20)
+    step("statvfs / fstatvfs", t_statvfs)
+
+    def t_nice():
+        assert os.getpriority(os.PRIO_PROCESS, 0) == 0
+        assert os.nice(5) == 5 and os.getpriority(os.PRIO_PROCESS, 0) == 5
+        os.setpriority(os.PRIO_PROCESS, 0, -3)
+        assert os.nice(0) == -3
+        os.setpriority(os.PRIO_PROCESS, 0, 0)
+        return "nice/getpriority/setpriority (calling thread priority follows)"
+    step("nice", t_nice)
+
+    def t_misc():
+        assert os.getloadavg() == (0.0, 0.0, 0.0)
+        assert os.confstr("CS_PATH") == "/bin:/usr/bin"
+        assert os.major(os.makedev(8, 3)) == 8 and os.minor(os.makedev(8, 3)) == 3
+        assert os.sysconf("SC_PAGE_SIZE") == 4096 and os.cpu_count() == 1
+        return "loadavg/confstr/makedev/sysconf/cpu_count"
+    step("misc", t_misc)
+
+    try:
+        import wiitools as wt
+        can_fork = wt.fork_available()
+    except Exception:
+        can_fork = False
+    if not can_fork:
+        print("  [SKIP] killpg / wait4 steps: needs os.fork()")
+        return
+
+    def t_killpg():
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(60)
+            os._exit(0)
+        os.killpg(pid, signal.SIGKILL)
+        p, st, ru = os.wait4(pid, 0)
+        assert p == pid and os.WIFSIGNALED(st) and os.WTERMSIG(st) == 9, (p, st)
+        return "killpg + wait4 (killed by signal 9)"
+    step("killpg / wait4", t_killpg)
+
+
 def test_fork_diag():
     """Measures HOW os.fork() behaves and prints plain statements: copy or move, shared or
     copied pages (COW), cost of one fork, whether parent and children overlap in time or are
@@ -4657,6 +4762,7 @@ MENU = [
     ("os.fork (real)", lambda: _run_single(test_fork)),
     ("os.fork Diagnose", lambda: _run_single(test_fork_diag)),
     ("os.pipe", lambda: _run_single(test_pipe)),
+    ("os extras (_wii_osext)", lambda: _run_single(test_osext)),
     ("MMU address spaces", lambda: _run_single(test_mmu)),
     ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
     ("stress (hostile children)", lambda: _run_single(test_stress)),

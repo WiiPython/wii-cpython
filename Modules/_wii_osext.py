@@ -271,8 +271,20 @@ def copy_file_range(src, dst, count, offset_src=None, offset_dst=None):
 @_export
 def posix_fallocate(fd, offset, length, /):
     need = offset + length
-    if os.fstat(fd).st_size < need:
-        os.ftruncate(fd, need)
+    size = os.fstat(fd).st_size
+    if size < need:
+        try:
+            os.ftruncate(fd, need)
+            size = os.fstat(fd).st_size
+        except OSError:
+            pass
+        # libfat's ftruncate() does not always grow a file: write the missing zeros
+        while size < need:
+            n = min(65536, need - size)
+            w = pwrite(fd, bytes(n), size)
+            if w <= 0:
+                raise OSError(28, 'No space left on device')
+            size += w
 
 
 # ---- device numbers (Linux encoding) ----------------------------------------------
@@ -331,6 +343,84 @@ def confstr(name, /):
     if name in ('CS_PATH', 0):
         return '/bin:/usr/bin'
     raise ValueError('unrecognized configuration name')
+
+
+# ---- file system size -------------------------------------------------------------
+_statvfs_result = None
+
+
+def _make_statvfs_result(values):
+    global _statvfs_result
+    if _statvfs_result is None:
+        from collections import namedtuple
+        _statvfs_result = namedtuple(
+            'statvfs_result',
+            'f_bsize f_frsize f_blocks f_bfree f_bavail f_files f_ffree f_favail '
+            'f_flag f_namemax f_fsid')
+        _statvfs_result.__module__ = 'os'
+    return _statvfs_result(*values)
+
+
+@_export
+def statvfs(path):
+    if isinstance(path, int):
+        return fstatvfs(path)
+    import wiitools
+    return _make_statvfs_result(wiitools.statvfs(os.fsdecode(os.fspath(path))))
+
+
+@_export
+def fstatvfs(fd, /):
+    # libsysbase cannot map a descriptor back to its path: answer for the device the
+    # program runs from (sys.prefix = "sd:/python" or "usb:/python").
+    import sys
+    os.fstat(fd)                                  # EBADF for a bad descriptor
+    dev = sys.prefix.split(':', 1)[0] + ':/' if ':' in sys.prefix else '/'
+    return statvfs(dev)
+
+
+# ---- priorities / process groups --------------------------------------------------
+# The Wii scheduler has one priority per THREAD (LWP 0..127, Python threads run at 0), so
+# "nice" is kept per process id and applied to the calling thread as 64 - nice (above the
+# Python worker threads for every nice value).
+_nice = {}
+
+
+def _prio_pid(which, who):
+    if which not in (0, 1, 2):
+        raise ValueError('invalid which')
+    return who or os.getpid()
+
+
+@_export
+def getpriority(which, who):
+    return _nice.get(_prio_pid(which, who), 0)
+
+
+@_export
+def setpriority(which, who, priority):
+    pid = _prio_pid(which, who)
+    priority = max(-20, min(19, int(priority)))
+    _nice[pid] = priority
+    if pid == os.getpid():
+        try:
+            import wiitools
+            wiitools.lwp_set_priority(64 - priority)
+        except Exception:
+            pass
+
+
+@_export
+def nice(increment):
+    new = max(-20, min(19, _nice.get(os.getpid(), 0) + int(increment)))
+    setpriority(0, 0, new)
+    return new
+
+
+@_export
+def killpg(pgid, signal, /):
+    # a process group is one process on the Wii
+    return os.kill(pgid, signal)
 
 
 # ---- spawning ---------------------------------------------------------------------

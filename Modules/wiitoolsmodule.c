@@ -5956,6 +5956,36 @@ static PyObject* wt_unsetenv(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* statvfs(path) -> 10-tuple (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag,
+ * namemax) + fsid: libsysbase's statvfs() asks the device (libfat answers for sd:/ usb:/). */
+#include <sys/statvfs.h>
+static PyObject* wt_statvfs(PyObject *self, PyObject *args)
+{
+    char *path;
+    struct statvfs sv;
+    int rc;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "et:statvfs", Py_FileSystemDefaultEncoding, &path))
+        return NULL;
+    memset(&sv, 0, sizeof sv);
+    Py_BEGIN_ALLOW_THREADS
+    rc = statvfs(path, &sv);
+    Py_END_ALLOW_THREADS
+    if (rc != 0) {
+        PyObject *r = PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
+        PyMem_Free(path);
+        return r;
+    }
+    PyMem_Free(path);
+    return Py_BuildValue("(KKKKKKKKKKK)",
+                         (unsigned long long)sv.f_bsize, (unsigned long long)sv.f_frsize,
+                         (unsigned long long)sv.f_blocks, (unsigned long long)sv.f_bfree,
+                         (unsigned long long)sv.f_bavail, (unsigned long long)sv.f_files,
+                         (unsigned long long)sv.f_ffree, (unsigned long long)sv.f_favail,
+                         (unsigned long long)sv.f_flag, (unsigned long long)sv.f_namemax,
+                         (unsigned long long)sv.f_fsid);
+}
+
 /* pipe() -> (read_fd, write_fd): anonymous pipe, see dlfcn/wii_pipe.c (os.pipe is built on it). */
 static PyObject* wt_pipe(PyObject *self, PyObject *args)
 {
@@ -6141,6 +6171,7 @@ static PyMethodDef wiitools_methods[] = {
     {"mmu_read", wt_mmu_read, METH_VARARGS, "mmu_read(id, offset, n) -> bytes : read a space through its physical frames (any thread)"},
     {"mmu_write", wt_mmu_write, METH_VARARGS, "mmu_write(id, offset, data) -> int : write a space through its physical frames (any thread)"},
     {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
+    {"statvfs", wt_statvfs, METH_VARARGS, "statvfs(path) -> (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag, namemax, fsid) (used for os.statvfs)"},
     {"pipe", wt_pipe, METH_NOARGS, "pipe() -> (read_fd, write_fd) : anonymous pipe (used for os.pipe)"},
     {"putenv", wt_putenv, METH_VARARGS, "putenv(key, value) : set a libc environment variable (used for os.putenv)"},
     {"unsetenv", wt_unsetenv, METH_VARARGS, "unsetenv(key) : remove a libc environment variable (used for os.unsetenv)"},

@@ -1158,6 +1158,13 @@ def mmu_ea_write(offset: int, data: bytes) -> int:
     """Write through the effective address: the calling thread's own view."""
     ...
 
+# --------------- File system information ---------------
+def statvfs(path: str | bytes) -> tuple[int, int, int, int, int, int, int, int, int, int, int]:
+    """Size/free information of the file system that holds `path` (backs os.statvfs):
+    (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag, namemax, fsid).
+    OSError if the device does not support it."""
+    ...
+
 # --------------- Pipes ---------------
 def pipe() -> tuple[int, int]:
     """Anonymous pipe (backs os.pipe): returns (read_fd, write_fd).  16 KB buffer, blocking
