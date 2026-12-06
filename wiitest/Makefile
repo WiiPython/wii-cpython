@@ -229,6 +229,10 @@ SECTIONS {
 }
 endef
 
+# os.pipe (dlfcn/wii_pipe.c): with real fork() each process holds its own descriptors
+# of a pipe, so close/dup/dup2 must go through the wrappers there.
+LDFLAGS += -Wl,--wrap=close -Wl,--wrap=dup -Wl,--wrap=dup2
+
 ifeq ($(WII_FORK),1)
   CFLAGS  += -DWII_FORK
   LDSCRIPT := $(MAKEFILE_DIR)$(BUILD)/fork.ld

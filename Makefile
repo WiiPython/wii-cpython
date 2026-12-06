@@ -273,8 +273,10 @@ GLIBC_SPAWN_OBJ := $(GLIBC_OUT)/wii_spawn.o
 GLIBC_LOG_OBJ   := $(GLIBC_OUT)/wii_log.o
 GLIBC_MMU_OBJ   := $(GLIBC_OUT)/wii_mmu.o
 GLIBC_FORK_OBJ  := $(GLIBC_OUT)/wii_fork.o
+GLIBC_PIPE_OBJ  := $(GLIBC_OUT)/wii_pipe.o
 
 $(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h \
+              $(GLIBC_DIR)/wii_pipe.c $(GLIBC_DIR)/wii_pipe.h \
               $(GLIBC_DIR)/wii_spawn.c $(GLIBC_DIR)/wii_spawn.h \
               $(GLIBC_DIR)/wii_mmu.c $(GLIBC_DIR)/wii_mmu.h \
               $(GLIBC_DIR)/wii_fork.c $(GLIBC_DIR)/wii_fork.h \
@@ -285,11 +287,12 @@ $(GLIBC_LIB): $(GLIBC_DIR)/wii_dlfcn.c $(GLIBC_DIR)/wii_dlfcn.h \
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_log.c" -o "$(GLIBC_LOG_OBJ)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_mmu.c" -o "$(GLIBC_MMU_OBJ)"
 	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_fork.c" -o "$(GLIBC_FORK_OBJ)"
+	$(CC) $(CFLAGS) $(CFLAGS_WII) -c "$(GLIBC_DIR)/wii_pipe.c" -o "$(GLIBC_PIPE_OBJ)"
 	@rm -f "$(GLIBC_LIB)"
-	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)"
+	$(AR) rcs "$(GLIBC_LIB)" "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)" "$(GLIBC_PIPE_OBJ)"
 
 glibc-clean:
-	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)" "$(GLIBC_LIB)"
+	@-rm -f "$(GLIBC_OBJ)" "$(GLIBC_SPAWN_OBJ)" "$(GLIBC_LOG_OBJ)" "$(GLIBC_MMU_OBJ)" "$(GLIBC_FORK_OBJ)" "$(GLIBC_PIPE_OBJ)" "$(GLIBC_LIB)"
 
 # .a-Dateien der jeweils ANDEREN libogc-Variante duerfen nicht nach $(LIB_DIR)
 # kopiert werden (gleiche Dateinamen!) -> beim Einsammeln ausschliessen.

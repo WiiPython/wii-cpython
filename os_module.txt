@@ -18,8 +18,8 @@ Legende "Emulierbar":
 
 | Name                                                  | Was ist das                          | Emulierbar | Wie                                                                  |
 |-------------------------------------------------------|--------------------------------------|------------|----------------------------------------------------------------------|
-| pipe, pipe2                                           | anonyme Pipe, gibt zwei fds zurück   | 🟡         | Ringpuffer als libsysbase-devoptab-Gerät; select braucht extra Shim  |
-| dup                                                   | fd duplizieren                       | 🟡         | libsysbase hat kein dup; eigene fd-Tabelle oder Gerät nötig          |
+| pipe, pipe2                                           | anonyme Pipe, gibt zwei fds zurück   | ✅ erledigt | Ringpuffer als devoptab-Gerät (dlfcn/wii_pipe.c), select/poll und fork gehen |
+| dup                                                   | fd duplizieren                       | ✅ war da  | libsysbase hat dup/dup2 (os.dup ging nur wegen fcntl-Aufruf nicht, behoben) |
 | pread, pwrite                                         | lesen/schreiben an Offset            | ✅         | lseek + read/write + lseek zurück (nicht thread-sicher)              |
 | readv, writev, preadv, pwritev                        | gesammelt lesen/schreiben            | ✅         | Schleife über read/write                                             |
 | sendfile                                              | Datei -> fd kopieren                 | ✅         | Kopierschleife                                                       |

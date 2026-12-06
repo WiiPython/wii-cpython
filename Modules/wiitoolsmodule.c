@@ -5784,6 +5784,7 @@ static PyObject* wt_elf_kill(PyObject *self, PyObject *args)
  * ------------------------------------------------------------------------- */
 #include "../dlfcn/wii_mmu.h"
 #include "../dlfcn/wii_fork.h"
+#include "../dlfcn/wii_pipe.h"
 #ifdef WII_FORK_PRIV
 #  include "wii_pmalloc.h"
 #endif
@@ -5953,6 +5954,21 @@ static PyObject* wt_unsetenv(PyObject *self, PyObject *args)
         return NULL;
     }
     Py_RETURN_NONE;
+}
+
+/* pipe() -> (read_fd, write_fd): anonymous pipe, see dlfcn/wii_pipe.c (os.pipe is built on it). */
+static PyObject* wt_pipe(PyObject *self, PyObject *args)
+{
+    int fds[2], rc;
+    (void)self; (void)args;
+    Py_BEGIN_ALLOW_THREADS
+    rc = wii_pipe_create(fds);
+    Py_END_ALLOW_THREADS
+    if (rc < 0) {
+        errno = -rc;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    return Py_BuildValue("(ii)", fds[0], fds[1]);
 }
 
 /* ---- real fork() (dlfcn/wii_fork.c) ---------------------------------------------- */
@@ -6125,6 +6141,7 @@ static PyMethodDef wiitools_methods[] = {
     {"mmu_read", wt_mmu_read, METH_VARARGS, "mmu_read(id, offset, n) -> bytes : read a space through its physical frames (any thread)"},
     {"mmu_write", wt_mmu_write, METH_VARARGS, "mmu_write(id, offset, data) -> int : write a space through its physical frames (any thread)"},
     {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
+    {"pipe", wt_pipe, METH_NOARGS, "pipe() -> (read_fd, write_fd) : anonymous pipe (used for os.pipe)"},
     {"putenv", wt_putenv, METH_VARARGS, "putenv(key, value) : set a libc environment variable (used for os.putenv)"},
     {"unsetenv", wt_unsetenv, METH_VARARGS, "unsetenv(key) : remove a libc environment variable (used for os.unsetenv)"},
     {"fork_available", wt_fork_available, METH_NOARGS, "fork_available() -> bool : this program was started as an emulated process (real os.fork possible)"},

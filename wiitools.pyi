@@ -1158,6 +1158,13 @@ def mmu_ea_write(offset: int, data: bytes) -> int:
     """Write through the effective address: the calling thread's own view."""
     ...
 
+# --------------- Pipes ---------------
+def pipe() -> tuple[int, int]:
+    """Anonymous pipe (backs os.pipe): returns (read_fd, write_fd).  16 KB buffer, blocking
+    read/write, end of file once every write descriptor is closed.  Works with select/poll.
+    With os.fork() each process holds its own copy of the descriptors."""
+    ...
+
 # --------------- Environment ---------------
 def putenv(key: str | bytes, value: str | bytes) -> None:
     """Set a libc environment variable (backs os.putenv)."""

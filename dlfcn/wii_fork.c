@@ -30,6 +30,7 @@
 #include <signal.h>
 #include "wii_mmu.h"
 #include "wii_fork.h"
+#include "wii_pipe.h"
 
 #if __has_include(<tuxedo/thread.h>) && __has_include(<tuxedo/ppc/exception.h>)
 #  define WII_FORK_OK 1
@@ -223,7 +224,9 @@ int wii_proc_fork(void)
         memcpy((void *)(child_hi - len), (const void *)lo, len);
         relocate((uint32_t *)(child_hi - len), len, lo, hi, f->delta);
         relocate((uint32_t *)f->jb, sizeof f->jb, lo, hi, f->delta);
+        wii_pipe_fork(me->pid, pid);   /* the child holds the parent's pipe descriptors */
         if (LWP_CreateThread(&f->lwp, child_entry, f, NULL, BOOT_STACK, 64) != 0) {
+            wii_pipe_proc_gone(pid);
             wii_mmu_space_free(f->space);
             free(blk);
             f->used = 0;
@@ -244,6 +247,7 @@ void wii_proc_exit(int status)
     if (!me || me->pid == 1) return;   /* process 1: the caller ends the whole program */
     int is_main = wii_mmu_self() == me->kthr;
     me->status = status & 0xff;
+    wii_pipe_proc_gone(me->pid);       /* its pipe descriptors close: readers see end of file */
     /* A process that ends takes all its other threads with it (watcher, Python threads). */
     wii_mmu_suspend_threads(me->space, wii_mmu_self());
     me->killed = !is_main;
@@ -263,6 +267,7 @@ void wii_proc_die(int sig)
     if (!me || me->pid == 1) return;
     is_main = wii_mmu_self() == me->kthr;
     me->term_sig = sig;
+    wii_pipe_proc_gone(me->pid);
     wii_mmu_suspend_threads(me->space, wii_mmu_self());
     me->killed = !is_main;
     me->zombie = 1;
@@ -290,6 +295,7 @@ int wii_proc_kill(int pid, int sig)
         p->term_sig = SIGKILL;
         p->killed = 1;
         p->zombie = 1;
+        wii_pipe_proc_gone(p->pid);
         return 0;
     }
     p->pending_sig = sig;

@@ -31,6 +31,12 @@
 #endif
 
 #include <unistd.h>   /* usleep() for the empty-set timeout case */
+#include "../dlfcn/wii_pipe.h"
+
+/* Descriptors of pipes (os.pipe, dlfcn/wii_pipe.c) are not sockets: net_poll() would reject
+ * them.  They are checked by wii_pipe_poll() instead; as soon as a call contains a pipe, the
+ * wait becomes a loop of "check the pipes, net_poll(0) the sockets, sleep 1 ms". */
+#define PIPE_EV(ev)  ((((ev) & POLLIN) ? WII_PIPE_IN : 0) | (((ev) & POLLOUT) ? WII_PIPE_OUT : 0))
 
 /* select() bridge implemented on top of net_poll().
  *
@@ -51,7 +57,9 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 
     struct pollsd psd[FD_SETSIZE];
     int slot[FD_SETSIZE];   /* fd -> index into psd[], or -1 if not watched */
-    int n = 0;
+    int pslot[FD_SETSIZE];  /* fd -> index into pfd[], or -1 */
+    int pfd[FD_SETSIZE], pev[FD_SETSIZE], prev[FD_SETSIZE];
+    int n = 0, np = 0;
 
     for (int fd = 0; fd < nfds; fd++) {
         u32 ev = 0;
@@ -59,7 +67,13 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
         if (wfds && FD_ISSET(fd, wfds)) ev |= POLLOUT;
         if (efds && FD_ISSET(fd, efds)) ev |= POLLPRI;
         slot[fd] = -1;
+        pslot[fd] = -1;
         if (!ev) continue;
+        if (wii_pipe_isfd(fd)) {
+            pfd[np] = fd; pev[np] = (int)ev; prev[np] = 0;
+            pslot[fd] = np++;
+            continue;
+        }
         psd[n].socket  = fd;
         psd[n].events  = ev;
         psd[n].revents = 0;
@@ -77,7 +91,7 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
         ms = (msec > 0x7fffffffLL) ? 0x7fffffff : (int)msec;
     }
 
-    if (n == 0) {
+    if (n == 0 && np == 0) {
         /* No fds to watch: net_poll() rejects nfds==0, so emulate select()'s
            pure-timeout behaviour with a sleep. */
         if (ms > 0) usleep((useconds_t)ms * 1000);
@@ -87,8 +101,27 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
         return 0;
     }
 
-    int ret = net_poll(psd, n, ms);
-    if (ret < 0) { errno = -ret; return -1; }   /* libogc: negated errno */
+    if (np == 0) {
+        int ret = net_poll(psd, n, ms);
+        if (ret < 0) { errno = -ret; return -1; }   /* libogc: negated errno */
+    } else {
+        for (;;) {
+            int ready = 0;
+            for (int i = 0; i < np; i++) {
+                int r = wii_pipe_poll(pfd[i], PIPE_EV(pev[i]));
+                prev[i] = r < 0 ? 0 : r;
+                if (prev[i]) ready = 1;
+            }
+            if (n > 0) {
+                int ret = net_poll(psd, n, 0);
+                if (ret < 0) { errno = -ret; return -1; }
+                if (ret > 0) ready = 1;
+            }
+            if (ready || ms == 0) break;
+            usleep(1000);
+            if (ms > 0) ms--;
+        }
+    }
 
     /* Rebuild the fd_sets from revents.  Standard select()-over-poll mapping:
        read  = POLLIN|POLLHUP|POLLERR, write = POLLOUT|POLLERR, except = POLLPRI.
@@ -99,12 +132,17 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 
     int count = 0;
     for (int fd = 0; fd < nfds; fd++) {
-        int k = slot[fd];
-        if (k < 0) continue;
-        u32 re = (u32)psd[k].revents;
-        if (rfds && (re & (POLLIN | POLLHUP | POLLERR))) { FD_SET(fd, rfds); count++; }
-        if (wfds && (re & (POLLOUT | POLLERR)))          { FD_SET(fd, wfds); count++; }
-        if (efds && (re & POLLPRI))                      { FD_SET(fd, efds); count++; }
+        int k = slot[fd], pk = pslot[fd];
+        if (k >= 0) {
+            u32 re = (u32)psd[k].revents;
+            if (rfds && (re & (POLLIN | POLLHUP | POLLERR))) { FD_SET(fd, rfds); count++; }
+            if (wfds && (re & (POLLOUT | POLLERR)))          { FD_SET(fd, wfds); count++; }
+            if (efds && (re & POLLPRI))                      { FD_SET(fd, efds); count++; }
+        } else if (pk >= 0) {
+            int re = prev[pk];
+            if (rfds && (pev[pk] & POLLIN)  && (re & (WII_PIPE_IN | WII_PIPE_HUP))) { FD_SET(fd, rfds); count++; }
+            if (wfds && (pev[pk] & POLLOUT) && (re & (WII_PIPE_OUT | WII_PIPE_ERR))) { FD_SET(fd, wfds); count++; }
+        }
     }
     return count;
 }
@@ -113,17 +151,56 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 /* poll Bridge: struct pollfd kommt bereits von poll.h (oben eingebunden) */
 static int wii_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
     struct pollsd mapped[32];
+    int idx[32], nm = 0, np = 0;
     if (nfds == 0) return 0;   /* IOS rejects nfds=0; empty set has no events */
     if (nfds > 32u) return -1;
     for (unsigned int i = 0; i < nfds; i++) {
-        mapped[i].socket  = (s32)fds[i].fd;
-        mapped[i].events  = (u32)fds[i].events;
-        mapped[i].revents = 0;
+        fds[i].revents = 0;
+        if (wii_pipe_isfd(fds[i].fd)) { idx[i] = -1; np++; continue; }
+        idx[i] = nm;
+        mapped[nm].socket  = (s32)fds[i].fd;
+        mapped[nm].events  = (u32)fds[i].events;
+        mapped[nm].revents = 0;
+        nm++;
     }
-    if (net_poll(mapped, (s32)nfds, (s32)timeout) < 0) return -1;
-    for (unsigned int i = 0; i < nfds; i++)
-        fds[i].revents = (short)mapped[i].revents;
-    return 0;
+    if (np == 0) {
+        int ret = net_poll(mapped, (s32)nfds, (s32)timeout);
+        if (ret < 0) { errno = -ret; return -1; }
+    } else {
+        int ms = timeout;
+        for (;;) {
+            int ready = 0;
+            for (unsigned int i = 0; i < nfds; i++) {
+                if (idx[i] >= 0) continue;
+                int r = wii_pipe_poll(fds[i].fd, PIPE_EV(fds[i].events));
+                int rev = 0;
+                if (r > 0) {
+                    if (r & (WII_PIPE_IN)) rev |= POLLIN;
+                    if (r & (WII_PIPE_OUT)) rev |= POLLOUT;
+                    if (r & WII_PIPE_HUP) rev |= POLLHUP;
+                    if (r & WII_PIPE_ERR) rev |= POLLERR;
+                    ready = 1;
+                }
+                fds[i].revents = (short)rev;
+            }
+            if (nm > 0) {
+                int ret = net_poll(mapped, nm, 0);
+                if (ret < 0) return -1;
+                if (ret > 0) ready = 1;
+            }
+            if (ready || ms == 0) break;
+            usleep(1000);
+            if (ms > 0) ms--;
+        }
+    }
+    /* poll() returns the NUMBER of descriptors with events: select.poll().poll() builds its
+     * result list from that count (it used to get 0 here and always returned []). */
+    int count = 0;
+    for (unsigned int i = 0; i < nfds; i++) {
+        if (idx[i] >= 0) fds[i].revents = (short)mapped[idx[i]].revents;
+        if (fds[i].revents) count++;
+    }
+    return count;
 }
 #define poll wii_poll
 

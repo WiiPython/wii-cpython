@@ -2394,6 +2394,193 @@ def test_fork():
     step("page statistics", t_stats)
 
 
+def test_pipe():
+    """os.pipe(): ring buffer behind a libsysbase device (dlfcn/wii_pipe.c).  The last
+    steps use os.fork() (only when this program was started as an emulated process)."""
+    section("os.pipe")
+    import traceback, os, sys, time, stat, select, threading
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    def reap(pid):
+        p, st = os.waitpid(pid, 0)
+        assert p == pid, (p, pid)
+        return st
+
+    def t_basic():
+        r, w = os.pipe()
+        assert os.write(w, b"hello") == 5
+        assert os.read(r, 100) == b"hello"
+        assert stat.S_ISFIFO(os.fstat(r).st_mode)
+        os.close(w)
+        assert os.read(r, 10) == b"", "no EOF after the writer closed"
+        os.close(r)
+        return "write/read/EOF/fstat"
+    step("basic pipe", t_basic)
+
+    def t_fdopen():
+        r, w = os.pipe()
+        fw, fr = os.fdopen(w, "w"), os.fdopen(r, "r")
+        fw.write("line one\nline two\n")
+        fw.flush()
+        a, b = fr.readline(), fr.readline()
+        fw.close()
+        c = fr.read()
+        fr.close()
+        assert (a, b, c) == ("line one\n", "line two\n", ""), (a, b, c)
+        return "fdopen text mode"
+    step("fdopen", t_fdopen)
+
+    def t_dup():
+        r, w = os.pipe()
+        w2 = os.dup(w)
+        os.close(w)
+        os.write(w2, b"x")
+        assert os.read(r, 5) == b"x"
+        os.close(w2)
+        assert os.read(r, 5) == b""
+        os.close(r)
+        return "dup keeps the write end open"
+    step("dup", t_dup)
+
+    def t_epipe():
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            os.write(w, b"x")
+        except BrokenPipeError:
+            os.close(w)
+            return "BrokenPipeError without readers"
+        raise AssertionError("no EPIPE")
+    step("EPIPE", t_epipe)
+
+    def t_select():
+        r, w = os.pipe()
+        rl, wl, _ = select.select([r], [w], [], 0)
+        assert rl == [] and wl == [w], (rl, wl)
+        os.write(w, b"1")
+        rl, _, _ = select.select([r], [], [], 1)
+        assert rl == [r]
+        p = select.poll()
+        p.register(r, select.POLLIN)
+        assert p.poll(0) == [(r, select.POLLIN)], p.poll(0)
+        os.read(r, 1)
+        os.close(w)
+        rl, _, _ = select.select([r], [], [], 1)
+        assert rl == [r], "EOF not readable"
+        os.close(r)
+        return "select and poll"
+    step("select and poll", t_select)
+
+    def t_threads():
+        r, w = os.pipe()
+        data = bytes(range(256)) * 400          # 100 KB > the 16 KB pipe buffer
+        got = []
+        def reader():
+            while True:
+                b = os.read(r, 4096)
+                if not b:
+                    break
+                got.append(b)
+        th = threading.Thread(target=reader)
+        th.start()
+        os.write(w, data)
+        os.close(w)
+        th.join()
+        os.close(r)
+        assert b"".join(got) == data, len(b"".join(got))
+        return "100 KB between two threads"
+    step("threads", t_threads)
+
+    try:
+        import wiitools as wt
+        can_fork = wt.fork_available()
+    except Exception:
+        can_fork = False
+    if not can_fork:
+        print("  [SKIP] fork steps: this program was not started as an emulated process")
+        return
+
+    def t_fork_child_writes():
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r)
+            os.write(w, b"from child")
+            os.close(w)
+            os._exit(0)
+        os.close(w)
+        data = b""
+        while True:
+            b = os.read(r, 100)
+            if not b:
+                break
+            data += b
+        os.close(r)
+        st = reap(pid)
+        assert data == b"from child" and st == 0, (data, st)
+        return "child -> parent"
+    step("fork: child writes", t_fork_child_writes)
+
+    def t_fork_both():
+        p2c_r, p2c_w = os.pipe()
+        c2p_r, c2p_w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(p2c_w)
+            os.close(c2p_r)
+            os.write(c2p_w, os.read(p2c_r, 100).upper())
+            os._exit(0)
+        os.close(p2c_r)
+        os.close(c2p_w)
+        os.write(p2c_w, b"ping")
+        os.close(p2c_w)
+        out = os.read(c2p_r, 100)
+        assert os.read(c2p_r, 100) == b"", "no EOF after the child ended"
+        os.close(c2p_r)
+        st = reap(pid)
+        assert out == b"PING" and st == 0, (out, st)
+        return "parent <-> child"
+    step("fork: both directions", t_fork_both)
+
+    def t_fork_exit_no_close():
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.write(w, b"bye")
+            os._exit(0)                       # never closes w
+        os.close(w)
+        assert os.read(r, 10) == b"bye"
+        assert os.read(r, 10) == b"", "EOF expected once the child is gone"
+        os.close(r)
+        reap(pid)
+        return "EOF when the writing child ends"
+    step("fork: child ends without close", t_fork_exit_no_close)
+
+    def t_kill_child():
+        import signal
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(60)
+            os._exit(0)
+        os.close(w)
+        os.kill(pid, signal.SIGKILL)
+        reap(pid)
+        assert os.read(r, 10) == b""
+        os.close(r)
+        return "SIGKILL releases the child's pipe ends"
+    step("fork: killed child", t_kill_child)
+
+
 def test_fork_diag():
     """Measures HOW os.fork() behaves and prints plain statements: copy or move, shared or
     copied pages (COW), cost of one fork, whether parent and children overlap in time or are
@@ -4469,6 +4656,7 @@ MENU = [
     ("os.kill/waitpid/spawn", lambda: _run_single(test_os_proc)),
     ("os.fork (real)", lambda: _run_single(test_fork)),
     ("os.fork Diagnose", lambda: _run_single(test_fork_diag)),
+    ("os.pipe", lambda: _run_single(test_pipe)),
     ("MMU address spaces", lambda: _run_single(test_mmu)),
     ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
     ("stress (hostile children)", lambda: _run_single(test_stress)),

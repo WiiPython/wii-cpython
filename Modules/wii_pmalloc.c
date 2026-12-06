@@ -297,14 +297,24 @@ ssize_t wii_io_read(int fd, void *buf, size_t n)
 
 ssize_t wii_io_write(int fd, const void *buf, size_t n)
 {
-    ssize_t r;
+    size_t done = 0, chunk;
+    ssize_t r = 0;
     void *tmp;
     if (!wii_p_is_private(buf)) return write(fd, buf, n);
-    if (n > BOUNCE) n = BOUNCE;
-    tmp = memalign(32, n ? n : 32);
+    chunk = n > BOUNCE ? BOUNCE : n;
+    tmp = memalign(32, chunk ? chunk : 32);
     if (!tmp) { errno = ENOMEM; return -1; }
-    memcpy(tmp, buf, n);
-    r = write(fd, tmp, n);
+    /* Like a blocking write(): keep going until everything is written (or an error / a short
+     * write ends it), not just one bounce buffer worth. */
+    do {
+        size_t c = n - done > BOUNCE ? BOUNCE : n - done;
+        memcpy(tmp, (const char *)buf + done, c);
+        r = write(fd, tmp, c);
+        if (r < 0) break;
+        done += (size_t)r;
+        if ((size_t)r < c) break;
+    } while (done < n);
     free(tmp);
-    return r;
+    if (r < 0 && done == 0) return -1;
+    return (ssize_t)done;
 }

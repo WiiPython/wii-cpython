@@ -2707,7 +2707,8 @@ _Py_dup(int fd)
         _Py_END_SUPPRESS_IPH
         return -1;
     }
-#elif defined(HAVE_FCNTL_H) && defined(F_DUPFD_CLOEXEC)
+#elif defined(HAVE_FCNTL_H) && defined(F_DUPFD_CLOEXEC) && !defined(WII_BUILD)
+    /* Wii: libogc's fcntl() only knows sockets (ENOTSOCK for every other fd): use dup(). */
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
     fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
