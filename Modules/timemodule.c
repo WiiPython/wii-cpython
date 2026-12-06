@@ -2283,6 +2283,18 @@ pysleep(PyTime_t timeout)
 #endif
 
         int ret;
+#if defined(WII_BUILD) && !defined(HAVE_CLOCK_NANOSLEEP) && defined(HAVE_NANOSLEEP)
+        /* Wii: sleep in pieces of at most 10 ms.  A thread that is stopped for good (SIGKILL of
+         * a forked child suspends its threads) while asleep with a long timer armed leaves a
+         * stale timer behind that crashes libogc's scheduler later; a piece is over quickly.
+         * It also lets pending signals (our kill() emulation) run during a long sleep. */
+        int wii_chunked = 0;
+        if (timeout > 10 * 1000 * 1000) {
+            timeout_ts.tv_sec = 0;
+            timeout_ts.tv_nsec = 10 * 1000 * 1000;
+            wii_chunked = 1;
+        }
+#endif
         Py_BEGIN_ALLOW_THREADS
 #ifdef HAVE_CLOCK_NANOSLEEP
         ret = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &timeout_abs, NULL);
@@ -2297,6 +2309,20 @@ pysleep(PyTime_t timeout)
         Py_END_ALLOW_THREADS
 
         if (ret == 0) {
+#if defined(WII_BUILD) && !defined(HAVE_CLOCK_NANOSLEEP) && defined(HAVE_NANOSLEEP)
+            if (wii_chunked) {
+                if (PyErr_CheckSignals()) {
+                    return -1;
+                }
+                if (PyTime_Monotonic(&monotonic) < 0) {
+                    return -1;
+                }
+                timeout = deadline - monotonic;
+                if (timeout > 0) {
+                    continue;
+                }
+            }
+#endif
             break;
         }
 

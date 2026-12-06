@@ -1165,6 +1165,13 @@ def statvfs(path: str | bytes) -> tuple[int, int, int, int, int, int, int, int, 
     OSError if the device does not support it."""
     ...
 
+# --------------- Anonymous RAM file ---------------
+def memfd_create() -> int:
+    """Returns the fd of a new anonymous file that lives in RAM (backs os.memfd_create):
+    read/write/lseek/fstat/ftruncate/dup work, grows on demand (malloc), data is freed with
+    the last close.  No mmap, no sealing."""
+    ...
+
 # --------------- Pipes ---------------
 def pipe() -> tuple[int, int]:
     """Anonymous pipe (backs os.pipe): returns (read_fd, write_fd).  16 KB buffer, blocking

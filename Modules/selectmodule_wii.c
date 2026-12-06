@@ -31,6 +31,7 @@
 #endif
 
 #include <unistd.h>   /* usleep() for the empty-set timeout case */
+#include <ogc/lwp_watchdog.h>   /* gettime(), ticks_to_millisecs() */
 #include "../dlfcn/wii_pipe.h"
 
 /* Descriptors of pipes (os.pipe, dlfcn/wii_pipe.c) are not sockets: net_poll() would reject
@@ -94,7 +95,20 @@ static int wii_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
     if (n == 0 && np == 0) {
         /* No fds to watch: net_poll() rejects nfds==0, so emulate select()'s
            pure-timeout behaviour with a sleep. */
-        if (ms > 0) usleep((useconds_t)ms * 1000);
+        /* Sleep in short pieces: a thread that is killed (SIGKILL of a forked child, which
+         * suspends its threads) while asleep with a long timer armed leaves a stale timer
+         * behind, and libogc's scheduler crashes on it later.  A short piece is gone fast. */
+        if (ms > 0) {
+            u64 end = gettime() + millisecs_to_ticks((u64)ms);
+            for (;;) {
+                u64 now = gettime();
+                u32 left;
+                if (now >= end) break;
+                left = (u32)ticks_to_millisecs(end - now);
+                if (left == 0) left = 1;
+                usleep(left > 10 ? 10000u : left * 1000u);
+            }
+        }
         if (rfds) FD_ZERO(rfds);
         if (wfds) FD_ZERO(wfds);
         if (efds) FD_ZERO(efds);

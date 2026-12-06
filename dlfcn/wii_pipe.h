@@ -26,6 +26,11 @@ extern "C" {
 /* Creates a pipe: fds[0] = read end, fds[1] = write end.  0 or -errno. */
 int wii_pipe_create(int fds[2]);
 
+/* Creates an anonymous file that lives in RAM (os.memfd_create): read/write/lseek/fstat/
+ * ftruncate/dup work, the data is freed with the last close.  Returns the fd or -errno.
+ * It is registered like a pipe descriptor, so with os.fork() close() needs the same wraps. */
+int wii_memfd_create(void);
+
 /* Readiness of descriptor fd for `events` (mask of WII_PIPE_IN/OUT); returns the revents
  * mask, or -1 if fd is not a pipe descriptor. */
 int wii_pipe_poll(int fd, int events);

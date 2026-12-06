@@ -278,7 +278,7 @@ def posix_fallocate(fd, offset, length, /):
             size = os.fstat(fd).st_size
         except OSError:
             pass
-        # libfat's ftruncate() does not always grow a file: write the missing zeros
+        # not every device can grow a file with ftruncate(): write the missing zeros
         while size < need:
             n = min(65536, need - size)
             w = pwrite(fd, bytes(n), size)
@@ -343,6 +343,30 @@ def confstr(name, /):
     if name in ('CS_PATH', 0):
         return '/bin:/usr/bin'
     raise ValueError('unrecognized configuration name')
+
+
+# ---- memfd_create -----------------------------------------------------------------
+EXPORTS.update({
+    'MFD_CLOEXEC': 1, 'MFD_ALLOW_SEALING': 2, 'MFD_HUGETLB': 4, 'MFD_HUGE_SHIFT': 26,
+    'MFD_HUGE_MASK': 0x3f,
+    'MFD_HUGE_64KB': 16 << 26, 'MFD_HUGE_512KB': 19 << 26, 'MFD_HUGE_1MB': 20 << 26,
+    'MFD_HUGE_2MB': 21 << 26, 'MFD_HUGE_8MB': 23 << 26, 'MFD_HUGE_16MB': 24 << 26,
+    'MFD_HUGE_32MB': 25 << 26, 'MFD_HUGE_256MB': 28 << 26, 'MFD_HUGE_512MB': 29 << 26,
+    'MFD_HUGE_1GB': 30 << 26, 'MFD_HUGE_2GB': 31 << 26, 'MFD_HUGE_16GB': 34 << 26,
+})
+
+
+@_export
+def memfd_create(name, flags=1):
+    """Anonymous file in RAM.  The flags are accepted but have no effect (no exec, no
+    sealing, no huge pages on the Wii); the name is only checked."""
+    name = os.fsdecode(name)
+    if len(os.fsencode(name)) > 249:
+        raise OSError(22, 'Invalid argument')
+    if flags & ~(1 | 2 | 4 | (0x3f << 26)):
+        raise OSError(22, 'Invalid argument')
+    import wiitools
+    return wiitools.memfd_create()
 
 
 # ---- file system size -------------------------------------------------------------

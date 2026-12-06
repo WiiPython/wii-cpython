@@ -169,6 +169,11 @@ static void *child_entry(void *p)
     proc_t *f = p;
     wii_mmu_attach(f->space);          /* private data and heap of the copy             */
     f->kthr = wii_mmu_self();
+    if (f->zombie) {                   /* SIGKILLed before it ever ran: just end here    */
+        wii_mmu_detach();
+        KThreadExit(0);
+        for (;;) ;
+    }
     longjmp(f->jb, 1);                 /* continue inside wii_proc_fork(), on the copy */
     return NULL;
 }
@@ -291,11 +296,15 @@ int wii_proc_kill(int pid, int sig)
     if (p == me) return -EINVAL;               /* the caller handles its own pid */
     if (sig == 0 || p->zombie) return 0;
     if (sig == SIGKILL) {
-        wii_mmu_suspend_threads(p->space, NULL);
+        /* Mark it dead FIRST: a child that has not attached to its space yet (killed right
+         * after fork) is not found by wii_mmu_suspend_threads(); child_entry() sees the
+         * mark after attaching and ends the thread itself. */
+        int n;
         p->term_sig = SIGKILL;
-        p->killed = 1;
         p->zombie = 1;
-        wii_pipe_proc_gone(p->pid);
+        n = wii_mmu_suspend_threads(p->space, NULL);
+        /* nothing suspended = the thread has not started yet: it ends by itself, wait joins it */
+        p->killed = n > 0;        wii_pipe_proc_gone(p->pid);
         return 0;
     }
     p->pending_sig = sig;

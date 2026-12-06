@@ -75,6 +75,6 @@ mode_t umask(mode_t mask) { (void)mask; return 0; }
 
 int flock(int fd, int operation) { (void)fd; (void)operation; return 0; }
 
-int ftruncate(int fd, off_t length) { (void)fd; (void)length; return 0; }
-
-int fsync(int fd) { (void)fd; return 0; }
+/* ftruncate() and fsync() are NOT stubbed: libsysbase has real ones (libfat truncates and
+ * flushes, memfd/pipe devices answer too).  The old no-op stubs made os.ftruncate,
+ * FileIO.truncate and os.fsync silently do nothing. */

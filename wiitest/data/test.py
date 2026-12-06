@@ -2665,6 +2665,40 @@ def test_osext():
         return "loadavg/confstr/makedev/sysconf/cpu_count"
     step("misc", t_misc)
 
+    def t_memfd():
+        import stat
+        fd = os.memfd_create("test", os.MFD_CLOEXEC)
+        assert os.write(fd, b"hello world") == 11
+        assert os.lseek(fd, 0, os.SEEK_SET) == 0 and os.read(fd, 100) == b"hello world"
+        assert os.fstat(fd).st_size == 11 and stat.S_ISREG(os.fstat(fd).st_mode)
+        os.ftruncate(fd, 5)
+        assert os.pread(fd, 100, 0) == b"hello"
+        os.pwrite(fd, b"X", 8)                       # a gap is filled with zeros
+        assert os.pread(fd, 100, 0) == b"hello\0\0\0X"
+        d = os.dup(fd)
+        os.lseek(d, 0, os.SEEK_SET)
+        assert os.read(fd, 2) == b"he", "dup shares the file offset"
+        os.close(fd)
+        assert os.pread(d, 5, 0) == b"hello", "data survives the first close"
+        big = bytes(range(256)) * 1024               # 256 KB: the buffer has to grow
+        os.lseek(d, 0, os.SEEK_SET)
+        os.write(d, big)
+        assert os.pread(d, 16, 100000) == big[100000:100016]
+        os.close(d)
+        try:
+            os.memfd_create("x", 0x10)               # an unknown flag
+        except OSError:
+            pass
+        else:
+            raise AssertionError("bad flags accepted")
+        f = os.fdopen(os.memfd_create("t"), "w+")
+        f.write("line1\nline2\n")
+        f.seek(0)
+        assert f.readlines() == ["line1\n", "line2\n"]
+        f.close()
+        return "write/seek/read/ftruncate/dup/256 KB/fdopen"
+    step("memfd_create", t_memfd)
+
     try:
         import wiitools as wt
         can_fork = wt.fork_available()
@@ -2684,6 +2718,19 @@ def test_osext():
         assert p == pid and os.WIFSIGNALED(st) and os.WTERMSIG(st) == 9, (p, st)
         return "killpg + wait4 (killed by signal 9)"
     step("killpg / wait4", t_killpg)
+
+    def t_memfd_fork():
+        fd = os.memfd_create("shared")
+        pid = os.fork()
+        if pid == 0:
+            os.pwrite(fd, b"child was here", 0)
+            os.close(fd)
+            os._exit(0)
+        assert os.waitpid(pid, 0)[1] == 0
+        assert os.pread(fd, 100, 0) == b"child was here", "memfd is shared with the child"
+        os.close(fd)
+        return "memfd shared between parent and child; the child's close keeps it alive"
+    step("memfd_create + fork", t_memfd_fork)
 
 
 def test_fork_diag():

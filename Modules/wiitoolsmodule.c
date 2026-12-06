@@ -6001,6 +6001,21 @@ static PyObject* wt_pipe(PyObject *self, PyObject *args)
     return Py_BuildValue("(ii)", fds[0], fds[1]);
 }
 
+/* memfd_create() -> fd of an anonymous RAM file (os.memfd_create is built on it). */
+static PyObject* wt_memfd_create(PyObject *self, PyObject *args)
+{
+    int fd;
+    (void)self; (void)args;
+    Py_BEGIN_ALLOW_THREADS
+    fd = wii_memfd_create();
+    Py_END_ALLOW_THREADS
+    if (fd < 0) {
+        errno = -fd;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    return PyLong_FromLong(fd);
+}
+
 /* ---- real fork() (dlfcn/wii_fork.c) ---------------------------------------------- */
 static PyObject* wt_fork_available(PyObject *self, PyObject *args)
 {
@@ -6172,6 +6187,7 @@ static PyMethodDef wiitools_methods[] = {
     {"mmu_write", wt_mmu_write, METH_VARARGS, "mmu_write(id, offset, data) -> int : write a space through its physical frames (any thread)"},
     {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
     {"statvfs", wt_statvfs, METH_VARARGS, "statvfs(path) -> (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag, namemax, fsid) (used for os.statvfs)"},
+    {"memfd_create", wt_memfd_create, METH_NOARGS, "memfd_create() -> fd : anonymous file in RAM (used for os.memfd_create)"},
     {"pipe", wt_pipe, METH_NOARGS, "pipe() -> (read_fd, write_fd) : anonymous pipe (used for os.pipe)"},
     {"putenv", wt_putenv, METH_VARARGS, "putenv(key, value) : set a libc environment variable (used for os.putenv)"},
     {"unsetenv", wt_unsetenv, METH_VARARGS, "unsetenv(key) : remove a libc environment variable (used for os.unsetenv)"},

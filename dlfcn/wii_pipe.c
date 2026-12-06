@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ogc/machine/processor.h>
+#include <ogc/mutex.h>
 
 #include "wii_pipe.h"
 #include "wii_fork.h"
@@ -35,10 +36,16 @@ typedef struct {
     unsigned char *buf;
 } pipe_t;
 
-typedef struct {                   /* the fileStruct of one open()                         */
-    pipe_t *p;
-    int end;                       /* 0 = read end, 1 = write end                          */
+typedef struct {                   /* the fileStruct of one open() (pipe end or memfd)     */
+    int kind;                      /* KIND_PIPE or KIND_MEMFD                              */
+    pipe_t *p;                     /* pipe: the shared ring buffer (NULL for a memfd)      */
+    int end;                       /* pipe: 0 = read end, 1 = write end                    */
+    unsigned char *mbuf;           /* memfd: contents                                      */
+    size_t msize, mcap;            /* memfd: file size, allocated bytes                    */
+    off_t mpos;                    /* memfd: file offset (shared by dup()ed descriptors)   */
 } pfile_t;
+#define KIND_PIPE   0
+#define KIND_MEMFD  1
 
 typedef struct {                   /* registry: descriptor number -> pipe end              */
     pfile_t *fs;                   /* NULL = free                                          */
@@ -47,6 +54,7 @@ typedef struct {                   /* registry: descriptor number -> pipe end   
 } fdent_t;
 
 typedef struct {                   /* handed from wii_pipe_create() to pp_open()           */
+    int kind;
     pipe_t *p;
     int end;
     pfile_t *fs;                   /* out: the fileStruct libsysbase allocated             */
@@ -54,6 +62,7 @@ typedef struct {                   /* handed from wii_pipe_create() to pp_open()
 
 static fdent_t g_fd[MAXFD];
 static int g_dev = -1;
+static int g_mdev = -1;
 static open_req_t *g_open_req;
 
 #define LOCK(l)   _CPU_ISR_Disable(l)
@@ -89,7 +98,9 @@ static int pp_open(struct _reent *r, void *fs, const char *path, int flags, int 
 {
     pfile_t *f = fs;
     (void)path; (void)flags; (void)mode;
-    if (!g_open_req) { r->_errno = ENOENT; return -1; }   /* only wii_pipe_create() opens */
+    if (!g_open_req || g_open_req->kind != KIND_PIPE) { r->_errno = ENOENT; return -1; }
+    memset(f, 0, sizeof *f);                              /* only wii_pipe_create() opens */
+    f->kind = KIND_PIPE;
     f->p = g_open_req->p;
     f->end = g_open_req->end;
     f->p->handles++;
@@ -200,7 +211,190 @@ static const devoptab_t g_tab = {
     .fstat_r = pp_fstat,
 };
 
+/* ---- memfd: an anonymous file in RAM (device "memfd") ------------------------------- */
+/* Growing needs malloc/realloc, which must not run with interrupts disabled, so file data
+ * is protected by a mutex instead (one for all memfds: they are small and rare). */
+static mutex_t g_mm;
+static int g_mm_init;
+
+static int mm_open(struct _reent *r, void *fs, const char *path, int flags, int mode)
+{
+    pfile_t *f = fs;
+    (void)path; (void)flags; (void)mode;
+    if (!g_open_req || g_open_req->kind != KIND_MEMFD) { r->_errno = ENOENT; return -1; }
+    memset(f, 0, sizeof *f);
+    f->kind = KIND_MEMFD;
+    g_open_req->fs = f;
+    g_open_req = NULL;
+    return 0;
+}
+
+static int mm_close(struct _reent *r, void *fd)
+{
+    pfile_t *f = fd;
+    uint32_t level;
+    int i;
+    (void)r;
+    LOCK(level);
+    for (i = 0; i < MAXFD; i++)
+        if (g_fd[i].fs == f) { g_fd[i].fs = NULL; g_fd[i].nh = 0; }
+    UNLOCK(level);
+    free(f->mbuf);
+    f->mbuf = NULL;
+    return 0;
+}
+
+/* Makes room for `need` bytes (contents between the old size and `need` become zero). */
+static int mm_reserve(pfile_t *f, size_t need)
+{
+    if (need > f->mcap) {
+        size_t cap = f->mcap ? f->mcap : 4096;
+        unsigned char *nb;
+        while (cap < need) cap *= 2;
+        nb = realloc(f->mbuf, cap);
+        if (!nb) return -1;
+        f->mbuf = nb;
+        f->mcap = cap;
+    }
+    if (need > f->msize) memset(f->mbuf + f->msize, 0, need - f->msize);
+    return 0;
+}
+
+static ssize_t mm_read(struct _reent *r, void *fd, char *ptr, size_t len)
+{
+    pfile_t *f = fd;
+    size_t n = 0;
+    (void)r;
+    LWP_MutexLock(g_mm);
+    if ((size_t)f->mpos < f->msize) {
+        n = f->msize - (size_t)f->mpos;
+        if (n > len) n = len;
+        memcpy(ptr, f->mbuf + f->mpos, n);
+        f->mpos += (off_t)n;
+    }
+    LWP_MutexUnlock(g_mm);
+    return (ssize_t)n;
+}
+
+static ssize_t mm_write(struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    pfile_t *f = fd;
+    size_t end = (size_t)f->mpos + len;
+    if (len == 0) return 0;
+    LWP_MutexLock(g_mm);
+    if (mm_reserve(f, end) < 0) {
+        LWP_MutexUnlock(g_mm);
+        r->_errno = ENOSPC;
+        return -1;
+    }
+    memcpy(f->mbuf + f->mpos, ptr, len);
+    f->mpos = (off_t)end;
+    if (end > f->msize) f->msize = end;
+    LWP_MutexUnlock(g_mm);
+    return (ssize_t)len;
+}
+
+static off_t mm_seek(struct _reent *r, void *fd, off_t pos, int dir)
+{
+    pfile_t *f = fd;
+    off_t base, np;
+    LWP_MutexLock(g_mm);
+    base = dir == 1 ? f->mpos : dir == 2 ? (off_t)f->msize : 0;
+    np = base + pos;
+    if ((dir != 0 && dir != 1 && dir != 2) || np < 0) {
+        LWP_MutexUnlock(g_mm);
+        r->_errno = EINVAL;
+        return -1;
+    }
+    f->mpos = np;
+    LWP_MutexUnlock(g_mm);
+    return np;
+}
+
+static int mm_fstat(struct _reent *r, void *fd, struct stat *st)
+{
+    pfile_t *f = fd;
+    (void)r;
+    memset(st, 0, sizeof *st);
+    st->st_mode = S_IFREG | 0600;
+    st->st_nlink = 1;
+    st->st_size = (off_t)f->msize;
+    st->st_blksize = 4096;
+    st->st_blocks = (blkcnt_t)((f->msize + 511) / 512);
+    return 0;
+}
+
+static int mm_ftruncate(struct _reent *r, void *fd, off_t len)
+{
+    pfile_t *f = fd;
+    if (len < 0) { r->_errno = EINVAL; return -1; }
+    LWP_MutexLock(g_mm);
+    if ((size_t)len > f->msize && mm_reserve(f, (size_t)len) < 0) {
+        LWP_MutexUnlock(g_mm);
+        r->_errno = ENOSPC;
+        return -1;
+    }
+    f->msize = (size_t)len;
+    LWP_MutexUnlock(g_mm);
+    return 0;
+}
+
+static int mm_fsync(struct _reent *r, void *fd)
+{
+    (void)r; (void)fd;
+    return 0;
+}
+
+static const devoptab_t g_mtab = {
+    .name = "memfd",
+    .structSize = sizeof(pfile_t),
+    .open_r = mm_open,
+    .close_r = mm_close,
+    .write_r = mm_write,
+    .read_r = mm_read,
+    .seek_r = mm_seek,
+    .fstat_r = mm_fstat,
+    .ftruncate_r = mm_ftruncate,
+    .fsync_r = mm_fsync,
+};
+
 /* ---- API --------------------------------------------------------------------------- */
+int wii_memfd_create(void)
+{
+    open_req_t req;
+    int fd, err, pid = wii_proc_pid();
+    uint32_t level;
+    if (g_mdev < 0) {
+        if (!g_mm_init) {
+            if (LWP_MutexInit(&g_mm, false) != 0) return -ENOMEM;
+            g_mm_init = 1;
+        }
+        g_mdev = AddDevice(&g_mtab);
+        if (g_mdev < 0) return -ENOMEM;
+    }
+    req.kind = KIND_MEMFD;
+    req.p = NULL;
+    req.end = 0;
+    req.fs = NULL;
+    LOCK(level);
+    g_open_req = &req;
+    UNLOCK(level);
+    fd = open("memfd:/", O_RDWR);
+    err = errno;
+    LOCK(level);
+    g_open_req = NULL;
+    UNLOCK(level);
+    if (fd < 0) return -err;
+    if (fd >= MAXFD || !req.fs) { REAL_CLOSE(fd); return -EMFILE; }
+    LOCK(level);
+    memset(&g_fd[fd], 0, sizeof g_fd[0]);
+    g_fd[fd].fs = req.fs;
+    g_fd[fd].hold[0] = pid;
+    g_fd[fd].nh = 1;
+    UNLOCK(level);
+    return fd;
+}
+
 int wii_pipe_create(int fds[2])
 {
     pipe_t *p;
@@ -218,6 +412,7 @@ int wii_pipe_create(int fds[2])
     if (!p->buf) { free(p); return -ENOMEM; }
     for (end = 0; end < 2; end++) {
         int err;
+        req.kind = KIND_PIPE;
         req.p = p;
         req.end = end;
         req.fs = NULL;
@@ -267,6 +462,10 @@ int wii_pipe_poll(int fd, int events)
     LOCK(level);
     e = entry(fd);
     if (!e) { UNLOCK(level); return -1; }
+    if (e->fs->kind == KIND_MEMFD) {            /* like a regular file: always ready */
+        UNLOCK(level);
+        return events & (WII_PIPE_IN | WII_PIPE_OUT);
+    }
     p = e->fs->p;
     if (e->fs->end == 0) {
         if (p->count > 0) rev |= WII_PIPE_IN;
