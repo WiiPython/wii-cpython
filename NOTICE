@@ -13,7 +13,7 @@ software that CPython incorporates, is in the file LICENSE and is retained uncha
 License of the Wii port
 -----------------------
 All files that were added to or changed in this tree for the Wii port (see the summary below) are
-Copyright (c) 2026 the Wii port contributors and are made available under the same terms as Python itself,
+Copyright (c) 2026 lberwa and are made available under the same terms as Python itself,
 the Python Software Foundation License Version 2 (file LICENSE), unless a file says otherwise.  Third-party
 components that are part of this tree or are linked into the binaries keep their own licenses: see
 THIRD_PARTY.md.
