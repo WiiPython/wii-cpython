@@ -222,9 +222,7 @@ mkancesdirs.c
 mkdirat.c
 mkdir.c
 mkdir-p.c
-mkfifoat.c
 mkfifo.c
-mknodat.c
 mknod.c
 mkstemp.c
 mkstemp-safer.c

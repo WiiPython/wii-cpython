@@ -397,3 +397,74 @@ free_mount_entry (struct mount_entry *entry)
 {
   (void) entry;
 }
+
+/* ---- links and special files: what Linux answers on a FAT (vfat) volume ------------------------
+ * libsysbase's versions fail with ENOSYS ("Function not implemented"); vfat gives EPERM for
+ * link/symlink/mknod/mkfifo and EINVAL for readlink of a file that is not a link. */
+#include <sys/stat.h>
+#undef link
+#undef symlink
+#undef readlink
+#undef mknod
+#undef mkfifo
+
+static int
+wii_exists (const char *p)
+{
+  struct stat st;
+  return stat (p, &st) == 0;
+}
+
+int
+link (const char *a, const char *b)
+{
+  if (!wii_exists (a)) { errno = ENOENT; return -1; }
+  errno = wii_exists (b) ? EEXIST : EPERM;
+  return -1;
+}
+
+int
+symlink (const char *a, const char *b)
+{
+  (void) a;
+  errno = wii_exists (b) ? EEXIST : EPERM;
+  return -1;
+}
+
+ssize_t
+readlink (const char *p, char *buf, size_t n)
+{
+  (void) buf; (void) n;
+  errno = wii_exists (p) ? EINVAL : ENOENT;
+  return -1;
+}
+
+int
+mknod (const char *p, mode_t m, dev_t d)
+{
+  (void) m; (void) d;
+  errno = wii_exists (p) ? EEXIST : EPERM;
+  return -1;
+}
+
+int
+mkfifo (const char *p, mode_t m)
+{
+  return mknod (p, m, 0);
+}
+
+/* mkfifoat/mknodat (gnulib's versions need fchdir, which libsysbase lacks): the directory descriptor is
+ * ignored, the programs only pass AT_FDCWD or an absolute/relative path that is valid as it is. */
+int
+mkfifoat (int dirfd, const char *p, mode_t m)
+{
+  (void) dirfd;
+  return mkfifo (p, m);
+}
+
+int
+mknodat (int dirfd, const char *p, mode_t m, dev_t d)
+{
+  (void) dirfd;
+  return mknod (p, m, d);
+}

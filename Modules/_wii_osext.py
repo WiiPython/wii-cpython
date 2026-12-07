@@ -4,8 +4,8 @@ Shipped to {dev}:/python/lib/.  The start-up patch (Python/pylifecycle.c) gives 
 module-level __getattr__ that looks a missing name up in EXPORTS and caches it in `os`,
 so this file is only imported when something asks for one of these names.
 
-What is NOT emulated (no sensible meaning on the Wii): pipe/dup, pseudo terminals,
-namespaces, eventfd/timerfd/memfd, xattr, mkfifo/mknod, splice, statvfs, sched_*, nice.
+Features a FAT volume or the Wii cannot provide (links, mkfifo/mknod, xattr, pseudo terminals,
+namespaces, timerfd, ...) fail with the errno a Linux box gives on a vfat mount (end of this file).
 """
 import os
 import sys
@@ -651,3 +651,221 @@ def eventfd_write(fd, value):
     if value < 0 or value > 0xfffffffffffffffe:
         raise OverflowError('value out of range')
     os.write(fd, int(value).to_bytes(8, sys.byteorder))
+
+
+# ---- things a Linux box with a FAT32 root answers with an error ---------------------------------
+# FAT has no links, special files, extended attributes, ...  These functions fail with the errno
+# (and message) Linux gives on a vfat mount, so scripts see the same exceptions as on a PC.
+import errno as _errno
+
+_MSG = {
+    'EPERM': 'Operation not permitted', 'ENOENT': 'No such file or directory',
+    'EEXIST': 'File exists', 'EINVAL': 'Invalid argument', 'ENOTSUP': 'Operation not supported',
+    'ENOSYS': 'Function not implemented', 'ENOTTY': 'Inappropriate ioctl for device',
+    'ESRCH': 'No such process', 'EBADF': 'Bad file descriptor',
+}
+
+
+def _fail(name, *files):
+    """Raise OSError(errno.<name>, <Linux message>, file, None, file2) (a subclass such as
+    PermissionError is picked by the errno, like in C)."""
+    code = getattr(_errno, name)
+    args = [code, _MSG[name]]
+    if files:
+        args += [files[0], None] + list(files[1:2])
+    raise OSError(*args)
+
+
+def _exists(path, follow=True):
+    try:
+        os.stat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _fspath(p):
+    return os.fsdecode(os.fspath(p)) if not isinstance(p, int) else p
+
+
+# hard and symbolic links (the os functions of the same name are redirected here at start-up)
+def fs_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+    if not _exists(src):
+        _fail('ENOENT', src, dst)
+    if _exists(dst):
+        _fail('EEXIST', src, dst)
+    _fail('EPERM', src, dst)          # vfat: "ln: failed to create hard link: Operation not permitted"
+
+
+def fs_symlink(src, dst, target_is_directory=False, *, dir_fd=None):
+    if _exists(dst):
+        _fail('EEXIST', src, dst)
+    _fail('EPERM', src, dst)          # vfat does not support symbolic links
+
+
+def fs_readlink(path, *, dir_fd=None):
+    if not _exists(path):
+        _fail('ENOENT', path)
+    _fail('EINVAL', path)             # not a symbolic link
+
+
+@_export
+def mkfifo(path, mode=0o666, *, dir_fd=None):
+    if _exists(path):
+        _fail('EEXIST', path)
+    _fail('EPERM', path)
+
+
+@_export
+def mknod(path, mode=0o600, device=0, *, dir_fd=None):
+    if _exists(path):
+        _fail('EEXIST', path)
+    if (mode & 0o170000) in (0, 0o100000):      # a plain file is allowed everywhere
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode & 0o7777))
+        return
+    _fail('EPERM', path)
+
+
+# extended attributes: not supported by vfat
+EXPORTS.update({'XATTR_CREATE': 1, 'XATTR_REPLACE': 2, 'XATTR_SIZE_MAX': 65536})
+
+
+def _xattr(path, attr):
+    if not isinstance(path, int) and not _exists(path):
+        _fail('ENOENT', path)
+    _fail('ENOTSUP', path)
+
+
+@_export
+def getxattr(path, attribute, *, follow_symlinks=True):
+    _xattr(path, attribute)
+
+
+@_export
+def setxattr(path, attribute, value, flags=0, *, follow_symlinks=True):
+    _xattr(path, attribute)
+
+
+@_export
+def removexattr(path, attribute, *, follow_symlinks=True):
+    _xattr(path, attribute)
+
+
+@_export
+def listxattr(path=None, *, follow_symlinks=True):
+    _xattr('.' if path is None else path, None)
+
+
+# splice: Linux needs a pipe on one side, else EINVAL
+@_export
+def splice(src, dst, count, offset_src=None, offset_dst=None, flags=0):
+    import stat
+    s, d = os.fstat(src), os.fstat(dst)
+    if not (stat.S_ISFIFO(s.st_mode) or stat.S_ISFIFO(d.st_mode)):
+        _fail('EINVAL')
+    if offset_src is not None and stat.S_ISFIFO(s.st_mode) or offset_dst is not None and stat.S_ISFIFO(d.st_mode):
+        raise OSError(29, 'Illegal seek')                # ESPIPE
+    return _copy(dst, src, count, offset_src, offset_dst)
+
+
+# pseudo terminals: there is no /dev/ptmx
+@_export
+def openpty():
+    _fail('ENOENT', '/dev/ptmx')
+
+
+@_export
+def posix_openpt(oflag, /):
+    _fail('ENOENT', '/dev/ptmx')
+
+
+@_export
+def forkpty():
+    _fail('ENOENT', '/dev/ptmx')
+
+
+@_export
+def grantpt(fd, /):
+    os.fstat(fd)
+    _fail('ENOTTY')
+
+
+@_export
+def unlockpt(fd, /):
+    os.fstat(fd)
+    _fail('ENOTTY')
+
+
+@_export
+def ptsname(fd, /):
+    os.fstat(fd)
+    _fail('ENOTTY')
+
+
+# namespaces / pidfd / timerfd: refused like a kernel without the feature
+EXPORTS.update({
+    'CLONE_VM': 0x100, 'CLONE_FS': 0x200, 'CLONE_FILES': 0x400, 'CLONE_SIGHAND': 0x800,
+    'CLONE_THREAD': 0x10000, 'CLONE_NEWNS': 0x20000, 'CLONE_SYSVSEM': 0x40000,
+    'CLONE_NEWTIME': 0x80, 'CLONE_NEWCGROUP': 0x2000000, 'CLONE_NEWUTS': 0x4000000,
+    'CLONE_NEWIPC': 0x8000000, 'CLONE_NEWUSER': 0x10000000, 'CLONE_NEWPID': 0x20000000,
+    'CLONE_NEWNET': 0x40000000,
+    'PIDFD_NONBLOCK': 0x800, 'P_PIDFD': 3,
+    'TFD_CLOEXEC': 0x80000, 'TFD_NONBLOCK': 0x800, 'TFD_TIMER_ABSTIME': 1,
+    'TFD_TIMER_CANCEL_ON_SET': 2,
+    # open() flags without a meaning here (Linux values)
+    'O_NOATIME': 0x40000, 'O_PATH': 0x200000, 'O_TMPFILE': 0x410000,
+})
+
+
+@_export
+def unshare(flags):
+    _fail('EPERM')                      # needs CAP_SYS_ADMIN, the Wii user is not root
+
+
+@_export
+def setns(fd, nstype=0):
+    os.fstat(fd)
+    _fail('EINVAL')
+
+
+@_export
+def pidfd_open(pid, flags=0):
+    if pid <= 0:
+        _fail('EINVAL')
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        _fail('ESRCH')
+    except OSError:
+        pass
+    _fail('ENOSYS')
+
+
+@_export
+def timerfd_create(clockid, /, *, flags=0):
+    _fail('ENOSYS')
+
+
+def _tfd(fd):
+    os.fstat(fd)
+    _fail('EINVAL')                     # not a timer descriptor
+
+
+@_export
+def timerfd_settime(fd, /, *, flags=0, initial=0.0, interval=0.0):
+    _tfd(fd)
+
+
+@_export
+def timerfd_settime_ns(fd, /, *, flags=0, initial=0, interval=0):
+    _tfd(fd)
+
+
+@_export
+def timerfd_gettime(fd, /):
+    _tfd(fd)
+
+
+@_export
+def timerfd_gettime_ns(fd, /):
+    _tfd(fd)
