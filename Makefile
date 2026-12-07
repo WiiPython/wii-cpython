@@ -839,6 +839,7 @@ SO_PY_TARGETS := \
     $(SO_OUT_DIR)/mmap.py \
     $(SO_OUT_DIR)/_wii_proc.py \
     $(SO_OUT_DIR)/_wii_osext.py \
+    $(SO_OUT_DIR)/_wii_ramzip.py \
     $(SO_OUT_DIR)/wiipath.py
 
 so-modules: $(SO_TARGETS) $(SO_PY_TARGETS) bin-modules
@@ -985,6 +986,11 @@ $(SO_OUT_DIR)/_wii_proc.py: $(MAKEFILE_DIR)Modules/_wii_proc.py
 # os functions/constants the Wii's posixmodule lacks (getuid, pread, sendfile, ...),
 # loaded lazily through os.__getattr__, see Modules/_wii_osext.py
 $(SO_OUT_DIR)/_wii_osext.py: $(MAKEFILE_DIR)Modules/_wii_osext.py
+	@mkdir -p $(SO_OUT_DIR)
+	cp $< $@
+
+# zip archives of .pyc (pip.zip, ...) served from RAM, installed at start-up (Modules/_wii_ramzip.py)
+$(SO_OUT_DIR)/_wii_ramzip.py: $(MAKEFILE_DIR)Modules/_wii_ramzip.py
 	@mkdir -p $(SO_OUT_DIR)
 	cp $< $@
 
