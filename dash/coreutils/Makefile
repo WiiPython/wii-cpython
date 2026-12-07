@@ -89,6 +89,8 @@ P_tac      := tac temp-stream
 P_tail     := tail iopoll
 P_tee      := tee iopoll
 P_test     := test test-test
+P_lbracket := test test-lbracket       # becomes "[" (the top Makefile renames it)
+P_grep     := grep                     # src/grep.c: a small grep of our own (POSIX regex from gnulib)
 P_touch    := touch
 P_tr       := tr
 P_true     := true true-true
@@ -143,11 +145,10 @@ D_cksum   := -DHASH_ALGO_CKSUM=1
 PROGS := $(sort $(patsubst P_%,%,$(filter P_%,$(.VARIABLES))))
 PROGS := $(foreach p,$(PROGS),$(if $(filter-out undefined,$(origin P_$(p))),$(p)))
 # Not shipped by default (they still compile: `make SKIP=` builds them):
-#  rm cp mv du chmod chown chgrp ginstall  -- recursion goes through gnulib's fts/openat emulation, which
-#     needs fchdir()/directory descriptors that libsysbase does not have ("rm -r": Permission denied);
-#     Python's built-in rm/cp/mv/chmod in _wii_proc.py do this correctly and would be shadowed by these ELFs
 #  factor  -- prints nothing (not understood yet);  fptest -- diagnostics for the port
-SKIP ?= rm cp mv du chmod chown chgrp ginstall factor fptest
+# rm cp mv du chmod chown chgrp ginstall work: lib/fts.c walks with full paths (WII_COREUTILS: FTS_NOCHDIR, no
+# fchdir()/directory descriptors, which libsysbase does not have), wii_shim.c has opendirat()/chmod()/chown().
+SKIP ?= factor fptest
 PROGS := $(filter-out $(SKIP),$(PROGS))
 TARGETS := $(addprefix $(OUT)/,$(PROGS))
 

@@ -3581,6 +3581,45 @@ def _print_results():
     wait_a()
 
 
+def test_shell():
+    """A small interactive shell: every line read with input() runs as subprocess.run(line, shell=True).
+    All commands are native programs from {dev}:/python/bin/ (only cd, export and exit are the shell's own).
+    Type 'exit' (or an empty line twice) to go back to the menu."""
+    section("shell: input() -> subprocess.run(shell=True)")
+    import os, subprocess
+    print("Commands run as native programs in " + sys.prefix + "/bin (ls, cat, cp, rm -r, grep, ...).")
+    print("cd / export work, 'exit' leaves, two empty lines leave too.")
+    empty = 0
+    while True:
+        try:
+            line = input(os.getcwd() + " $ ")
+        except (EOFError, KeyboardInterrupt):
+            break
+        line = line.strip()
+        if not line:
+            empty += 1
+            if empty >= 2:
+                break
+            continue
+        empty = 0
+        if line in ("exit", "quit"):
+            break
+        try:
+            p = subprocess.run(line, shell=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        except Exception as e:
+            print("shell error: " + repr(e))
+            continue
+        out = p.stdout.decode("utf-8", "replace")
+        err = p.stderr.decode("utf-8", "replace")
+        if out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        if err:
+            print(err, end="" if err.endswith("\n") else "\n")
+        if p.returncode:
+            print("[exit status %d]" % p.returncode)
+    ok("shell", "left")
+
+
 def test_ramzip():
     """Zip archives of .pyc served from RAM (Modules/ramzip.py): own zip built on the card, the
     explicit API, the number of SD accesses, and pip.zip (installed automatically at start-up)."""
@@ -5145,6 +5184,7 @@ MENU = [
     ("write usb",     lambda: _run_single(test_write_usb)),
     ("terminal ctrl",  lambda: _run_single(test_terminal_ctrl)),
     ("input()",        lambda: _run_single(test_input)),
+    ("shell (input -> shell=True)", lambda: _run_single(test_shell)),
     ("pip",            lambda: _run_single(test_pip)),
     ("pip install",    lambda: _run_single(test_pip_install)),
     ("pip remove",     lambda: _run_single(test_pip_remove)),

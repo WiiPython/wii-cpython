@@ -240,7 +240,6 @@ openat-die.c
 openat-proc.c
 openat-safer.c
 open.c
-opendirat.c
 opendir.c
 open-safer.c
 parse-datetime.c

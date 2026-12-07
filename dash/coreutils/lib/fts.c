@@ -473,6 +473,13 @@ FTS_OPEN (char * const *argv,
         sp->fts_compar = FTS_COMPAR_CAST(compar);
         sp->fts_options = options;
 
+#ifdef WII_COREUTILS
+        /* libsysbase has no fchdir() and no descriptors for directories: always walk with full
+           paths (NOCHDIR), like a logical walk. */
+        SET(FTS_NOCHDIR);
+        CLR(FTS_CWDFD);
+#endif
+
         /* Logical walks turn on NOCHDIR; symbolic links are too hard. */
         if (ISSET(FTS_LOGICAL)) {
                 SET(FTS_NOCHDIR);
@@ -1392,8 +1399,13 @@ fts_build (register FTSOBJ *sp, int type)
         if (continue_readdir)
           {
             DIR *dp = FTSENT_DIRP(cur);
+#ifdef WII_COREUTILS
+            dir_fd = -1;                /* libsysbase: no descriptors for directories (NOCHDIR mode) */
+            if (0)
+#else
             dir_fd = dirfd (dp);
             if (dir_fd < 0)
+#endif
               {
                 int dirfd_errno = errno;
                 closedir_and_clear (FTSENT_DIRP(cur));
@@ -1433,7 +1445,11 @@ fts_build (register FTSOBJ *sp, int type)
               {
                 if (!stat_optimization)
                   LEAVE_DIR (sp, cur, "4");
+#ifdef WII_COREUTILS
+                if (lstat (cur->fts_accpath, cur->fts_statp) != 0)
+#else
                 if (FSTAT (dir_fd, cur->fts_statp) != 0)
+#endif
                   {
                     int fstat_errno = errno;
                     closedir_and_clear (FTSENT_DIRP(cur));
@@ -1502,7 +1518,11 @@ fts_build (register FTSOBJ *sp, int type)
               {
                 if (ISSET(FTS_CWDFD))
                   dir_fd = fcntl (dir_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+#ifdef WII_COREUTILS
+                if (fts_safe_changedir(sp, cur, dir_fd, NULL)) {      /* NOCHDIR: returns 0 */
+#else
                 if (dir_fd < 0 || fts_safe_changedir(sp, cur, dir_fd, NULL)) {
+#endif
                         if (descend && type == BREAD)
                                 cur->fts_errno = errno;
                         cur->fts_flags |= FTS_DONTCHDIR;
@@ -2172,7 +2192,9 @@ static int
 internal_function
 fts_safe_changedir (FTSOBJ *sp, FTSENTRY *p, int fd, char const *dir)
 {
+#ifndef WII_COREUTILS
         fts_assert (0 <= fd || dir != NULL);
+#endif
         bool is_dotdot = dir && streq (dir, "..");
 
         /* This clause handles the unusual case in which FTS_NOCHDIR

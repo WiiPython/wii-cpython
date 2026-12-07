@@ -1025,6 +1025,8 @@ bin-modules: $(BIN_TARGETS) coreutils-bin
 coreutils-bin:
 	$(MAKE) -C $(MAKEFILE_DIR)dash/coreutils CC="$(SO_CC)" OUT="$(BIN_OUT_DIR)" \
 	    B="$(BUILD_DIR_ABS)/coreutils" WII_INC="-I$(LIBOGC_INC)"
+	@# "[" is test.c compiled with -DLBRACKET=1 (program name lbracket)
+	mv -f "$(BIN_OUT_DIR)/lbracket" "$(BIN_OUT_DIR)/["
 
 coreutils-bin-clean:
 	@rm -rf $(BUILD_DIR_ABS)/coreutils

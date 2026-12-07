@@ -468,3 +468,55 @@ mknodat (int dirfd, const char *p, mode_t m, dev_t d)
   (void) dirfd;
   return mknod (p, m, d);
 }
+
+/* ---- directories and permissions ---------------------------------------------------------------
+ * opendirat(): gnulib's version opens the directory with open() and fdopendir(); libsysbase can do
+ * neither (no descriptors for directories), so use opendir() on the path (fts runs in NOCHDIR mode here,
+ * so the names are full paths and the directory descriptor is never needed). */
+#include <dirent.h>
+DIR *
+opendirat (int dirfd, char const *dir, int extra_flags, int *pnew_fd)
+{
+  DIR *d = opendir (dir);
+  (void) dirfd; (void) extra_flags;
+  if (pnew_fd)
+    *pnew_fd = -1;
+  return d;
+}
+
+/* FAT has no permission bits (only a read-only attribute): chmod/chown report success for an existing
+   file, as a vfat mount with the "quiet" option does, instead of libsysbase's ENOSYS. */
+#undef chmod
+#undef fchmod
+#undef chown
+#undef fchown
+#undef lchown
+int
+chmod (const char *p, mode_t m)
+{
+  struct stat st;
+  (void) m;
+  return stat (p, &st);
+}
+
+int
+fchmod (int fd, mode_t m)
+{
+  (void) fd; (void) m;
+  return 0;
+}
+
+int
+chown (const char *p, uid_t u, gid_t g)
+{
+  struct stat st;
+  (void) u; (void) g;
+  return stat (p, &st);
+}
+
+int
+fchown (int fd, uid_t u, gid_t g)
+{
+  (void) fd; (void) u; (void) g;
+  return 0;
+}

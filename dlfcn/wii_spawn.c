@@ -365,6 +365,11 @@ static void *proc_main(void *arg) {
         r->_stdin = fin;
         r->_stdout = fout;
         r->_stderr = ferr;
+        /* A program may overwrite entries of its argv array (GNU tee: argv[0] = "standard output");
+         * p->argv[] is freed entry by entry later, so main() gets a copy of the pointer array. */
+        char **av = (char **)calloc((size_t)p->argc + 1, sizeof(char *));
+        if (av)
+            memcpy(av, p->argv, (size_t)p->argc * sizeof(char *));
         if (setjmp(p->jb) == 0) {
             p->jb_valid = 1;
             wii_log("spawn: calling main() of %s", p->argv[0] ? p->argv[0] : "?");
@@ -372,12 +377,13 @@ static void *proc_main(void *arg) {
              * it, so the limit stays put until main() returns.  Libraries that
              * use r14 as a callee-saved register restore it before returning. */
             __asm__ volatile("mr 14,%0" : : "r"(p->stack_limit));
-            status = p->entry(p->argc, p->argv);
+            status = p->entry(p->argc, av ? av : p->argv);
             wii_log("spawn: 1");
         } else {
             status = p->status;     /* set by wii_spawn_exit() */
         }
         wii_log("spawn: 2");
+        free(av);
         p->jb_valid = 0;
         wii_log("spawn: 3");
         fflush(fout);

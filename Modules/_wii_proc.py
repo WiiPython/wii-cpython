@@ -1396,7 +1396,11 @@ def b_test(a, i, o, e):
     return 0 if (r != neg) else 1
 
 
-BUILTINS = {
+# Every command is a native program in {dev}:/python/bin/ now (GNU coreutils, grep, which, clear, ...);
+# only the shell's own cd/export/exit are built in (see _Shell).  The b_* functions above are no longer
+# used; setting WII_PY_BUILTINS=1 in the environment brings the old Python versions back as a fallback
+# for commands that have no file in bin/.
+BUILTINS = {} if not os.environ.get("WII_PY_BUILTINS") else {
     "echo": b_echo, "cat": b_cat, "pwd": b_pwd, "ls": b_ls, "mkdir": b_mkdir,
     "rm": b_rm, "rmdir": b_rmdir, "cp": b_cp, "mv": b_mv, "touch": b_touch,
     "head": b_head, "tail": b_tail, "wc": b_wc, "grep": b_grep, "sort": b_sort,

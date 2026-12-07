@@ -91,6 +91,26 @@ extern "C" {
 # define IS_FILE_NAME_WITH_DIR(Filename) \
     (strchr ((Filename), '/') != NULL || strchr ((Filename), '\\') != NULL \
      || HAS_DEVICE (Filename))
+#elif defined WII_COREUTILS
+  /* libfat paths: "sd:/dir/file", "usb:/x".  A device name followed by ':' is a prefix like a DOS
+     drive, but of any length, and "sd:/x" is absolute. */
+static inline unsigned long
+wii_prefix_len (const char *f)
+{
+  unsigned long i = 0;
+  while (f[i] && f[i] != '/' && f[i] != ':')
+    i++;
+  return (f[i] == ':' && i > 0 && (f[i + 1] == '/' || f[i + 1] == 0)) ? i + 1 : 0;
+}
+# define ISSLASH(C) ((C) == '/')
+# define HAS_DEVICE(Filename) (wii_prefix_len (Filename) != 0)
+# define FILE_SYSTEM_PREFIX_LEN(Filename) wii_prefix_len (Filename)
+# define FILE_SYSTEM_DRIVE_PREFIX_CAN_BE_RELATIVE 0
+# define IS_ABSOLUTE_FILE_NAME(Filename) \
+    (ISSLASH ((Filename)[FILE_SYSTEM_PREFIX_LEN (Filename)]) || HAS_DEVICE (Filename))
+# define IS_RELATIVE_FILE_NAME(Filename) (! IS_ABSOLUTE_FILE_NAME (Filename))
+# define IS_FILE_NAME_WITH_DIR(Filename) \
+    (strchr ((Filename), '/') != NULL || HAS_DEVICE (Filename))
 #else
   /* Unix */
 # define ISSLASH(C) ((C) == '/')
