@@ -20,7 +20,10 @@ extern "C" {
 #endif
 
 #define WII_MMU_EA          0x10000000u
-#define WII_MMU_MAX_PAGES   4096        /* 16 MB of address space per space     */
+/* Address space per space (costs nothing until touched).  The memory that really backs it is the
+ * frame reserve taken from MEM2 (wii_mmu_frames_total()); the heap in wii_pmalloc.c ends where
+ * the frames end, so an allocation fails with ENOMEM instead of a page fault with no frame. */
+#define WII_MMU_MAX_PAGES   16384       /* 64 MB of address space per space     */
 #define WII_MMU_MAX_SPACES  8
 #define WII_MMU_PAGE        4096
 
@@ -78,6 +81,10 @@ int wii_mmu_boot(const void *image, unsigned image_size, int pages);
 /* Refill the frame reserve used by the page-fault handler (which must not call
  * malloc).  Called by every space operation; call it from allocators too. */
 void wii_mmu_maint(void);
+
+/* Number of frames in the reserve block taken from MEM2 (all processes share it); 0 if there is
+ * none.  Starts the MMU if needed (the block is reserved once). */
+int wii_mmu_frames_total(void);
 
 /* Counters, see WII_MMU_STAT_*. */
 int wii_mmu_stat(int which);

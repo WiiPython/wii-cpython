@@ -830,14 +830,8 @@ def setns(fd, nstype=0):
 
 @_export
 def pidfd_open(pid, flags=0):
-    if pid <= 0:
-        _fail('EINVAL')
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        _fail('ESRCH')
-    except OSError:
-        pass
+    # Like a kernel before Linux 5.3.  Nothing else may happen here: subprocess calls this at import
+    # time (_can_use_pidfd_open) and only needs an OSError; os.kill() would import _wii_proc.
     _fail('ENOSYS')
 
 

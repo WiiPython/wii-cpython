@@ -22,7 +22,7 @@ extern "C" {
 
 /* End (exclusive) of the window: the private heap may grow up to here.  The stack is
  * NOT in the window (see wii_fork.c: IOS needs physical addresses for its buffers). */
-#define WII_PROC_HEAP_END     (0x10000000u + 4096u * 4096u)
+#define WII_PROC_HEAP_END     (0x10000000u + 16384u * 4096u)      /* = WII_MMU_EA + WII_MMU_MAX_PAGES pages */
 
 /* >= 0 when forking is possible in this program (booted, MMU + COW support there). */
 int wii_proc_available(void);

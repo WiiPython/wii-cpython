@@ -17,7 +17,7 @@ if [ "$N" = mmu_cow ]; then                          # step 4: library + private
 fi
 WRAP=
 if [ "$N" = mmu_proc ]; then                         # step 5: wii_proc_boot()/wii_proc_fork()
-  EXTRA="../../dlfcn/wii_mmu.c ../../dlfcn/wii_fork.c"
+  EXTRA="../../dlfcn/wii_mmu.c ../../dlfcn/wii_fork.c ../../dlfcn/wii_pipe.c"
   LDS=./cow.ld
   WRAP="-Wl,--wrap=fork -Wl,--wrap=exit -Wl,--wrap=_exit"
 fi

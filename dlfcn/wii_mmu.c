@@ -43,13 +43,13 @@ int wii_mmu_stat(int which) { (void)which; return -ENOSYS; }
 #include <tuxedo/thread.h>
 #include <tuxedo/ppc/exception.h>
 
-#define HTAB_SIZE   0x40000u            /* 256 KB = 4096 PTEGs, HTABMASK = 3     */
-#define HTAB_MASK   3u
-#define NGROUPS     4096u
+#define HTAB_SIZE   0x100000u           /* 1 MB = 16384 PTEGs, HTABMASK = 15     */
+#define HTAB_MASK   15u
+#define NGROUPS     16384u              /* >= WII_MMU_MAX_PAGES: <= 1 PTE per group and space */
 #define PHYS(p)     ((uint32_t)(p) & 0x3fffffffu)
 #define MAX_THREADS 32
 #define VSID_BASE   0x100u
-#define VSID_STEP   0x1000u             /* >= pages per space; each space uses <= 1 PTE per group */
+#define VSID_STEP   0x4000u             /* = NGROUPS (>= pages per space); each space uses <= 1 PTE per group */
 #define POOL_N      32                  /* frames kept ready for the fault handler */
 
 #define PP_RW       2u                  /* key 1: read/write                     */
@@ -206,8 +206,7 @@ static void mem2_reserve(void)
     lo = (uint32_t)SYS_GetArena2Lo();
     hi = (uint32_t)SYS_GetArena2Hi();
     if (hi <= lo || hi - lo < (24u << 20)) return;      /* keep room for IOS/network */
-    bytes = hi - lo - (16u << 20);
-    if (bytes > (32u << 20)) bytes = 32u << 20;
+    bytes = hi - lo - (16u << 20);                      /* everything except 16 MB for libc/IOS */
     bytes &= ~(WII_MMU_PAGE - 1u);
     lo = (lo + (WII_MMU_PAGE - 1u)) & ~(WII_MMU_PAGE - 1u);
     if (hi - lo < bytes + (16u << 20)) bytes -= WII_MMU_PAGE;
@@ -260,6 +259,12 @@ static void frame_put(frame_t *f)       /* drop one reference (not from the hand
     _CPU_ISR_Restore(lvl);
     free(f->mem);
     free(f);
+}
+
+int wii_mmu_frames_total(void)
+{
+    mem2_reserve();
+    return g_ftab ? g_fcount : 0;
 }
 
 void wii_mmu_maint(void)

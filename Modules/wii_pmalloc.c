@@ -42,6 +42,7 @@ typedef struct chunk {
 #define SMALL_MAX   1016u               /* exact bins: 8 .. 1016 */
 #define NSMALL      128
 #define NBINS       160
+#define FRAME_MARGIN 512u               /* frames (2 MB) of the reserve that the heap never plans on */
 
 static chunk *g_bins[NBINS];
 static uint32_t g_binmap[NBINS / 32];
@@ -106,7 +107,19 @@ static int heap_init(void)
     }
     g_lo = ((uint32_t)__pybss_end + 4095u) & ~4095u;
     g_lo += WII_MMU_PAGE;                                  /* guard gap behind .bss.priv */
-    g_hi = WII_PROC_HEAP_END & ~7u;
+    /* The heap ends where the memory behind the window ends: a page fault that finds no free frame
+     * cannot be answered with an error (it would crash), so the allocator must refuse first.  All
+     * processes share the frame block; a margin stays free for copy-on-write copies. */
+    {
+        int total = wii_mmu_frames_total();
+        uint32_t lim = WII_PROC_HEAP_END;
+        if (total <= 0) lim = WII_MMU_EA + 4096u * WII_MMU_PAGE;          /* no MEM2 block: old 16 MB */
+        else if ((uint32_t)total > FRAME_MARGIN &&
+                 WII_MMU_EA + ((uint32_t)total - FRAME_MARGIN) * WII_MMU_PAGE < lim)
+            lim = WII_MMU_EA + ((uint32_t)total - FRAME_MARGIN) * WII_MMU_PAGE;
+        if (lim < g_lo + (1u << 20)) lim = g_lo + (1u << 20);
+        g_hi = lim & ~7u;
+    }
     g_top = (chunk *)g_lo;
     g_top_size = g_hi - g_lo;
     g_top->size = g_top_size | PREVINUSE;
