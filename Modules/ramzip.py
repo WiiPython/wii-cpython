@@ -4,6 +4,17 @@ zipimport opens the archive again for EVERY module it loads, and every open/seek
 the SD card.  This importer reads the (small) central directory when it is installed and the WHOLE archive
 into memory with ONE read when the first module is needed; after that no module import touches the card.
 
+Public API (any zip, any path; `import ramzip`):
+
+    ramzip.install(path, preload=False)   make the .pyc files of the archive importable; -> the archive's name
+                                          (installing the same path again is a no-op)
+    ramzip.preload(path)                  read the whole archive into RAM now (otherwise: at the first import)
+    ramzip.release(path)                  free the RAM copy (read again from the card if a module is needed)
+    ramzip.uninstall(path)                remove the importer and free the RAM copy (imported modules stay)
+    ramzip.installed()                    -> list of installed archive paths
+    ramzip.modules(path)                  -> sorted names of the modules in the archive
+    ramzip.read(path, name)               -> bytes of any file inside the archive (from RAM)
+
 Shipped to {dev}:/python/lib/.  The start-up patch (Python/pylifecycle.c) calls install() for every
 {dev}:/python/lib/*.zip.  The archive must hold uncompressed (zip -0) or deflated .pyc files, e.g. made with
 `python -m compileall -b --invalidation-mode unchecked-hash pkg` + `zip -0 -r pkg.zip pkg -i '*.pyc'`.
@@ -162,8 +173,16 @@ class _Finder:
         pass
 
 
-def install(path):
-    """Serve the .pyc files of the zip archive `path` from RAM (in front of PathFinder)."""
+_installed = {}                  # path -> finder
+
+
+def install(path, preload=False):
+    """Serve the .pyc files of the zip archive `path` from RAM (in front of PathFinder).
+    Only the central directory is read now; the archive itself is read at the first import
+    (or right away with preload=True).  Installing a path twice does nothing."""
+    path = str(path)
+    if path in _installed:
+        return path
     finder = _Finder(_Archive(path))
     pos = len(sys.meta_path)
     for i, f in enumerate(sys.meta_path):
@@ -171,4 +190,56 @@ def install(path):
             pos = i
             break
     sys.meta_path.insert(pos, finder)
-    return finder
+    _installed[path] = finder
+    if preload:
+        globals()['preload'](path)
+    return path
+
+
+def _get(path):
+    try:
+        return _installed[str(path)]._a
+    except KeyError:
+        raise ValueError('archive not installed: %s' % (path,))
+
+
+def preload(path):
+    """Read the whole archive into RAM now (one read)."""
+    a = _get(path)
+    if a.data is None:
+        with open(a.path, 'rb') as f:
+            a.data = f.read()
+
+
+def release(path):
+    """Free the RAM copy; a later import reads the archive again."""
+    _get(path).data = None
+
+
+def uninstall(path):
+    """Remove the importer and free the RAM copy (modules that are already imported stay)."""
+    path = str(path)
+    f = _installed.pop(path, None)
+    if f is None:
+        raise ValueError('archive not installed: %s' % (path,))
+    f._a.data = None
+    try:
+        sys.meta_path.remove(f)
+    except ValueError:
+        pass
+
+
+def installed():
+    return list(_installed)
+
+
+def modules(path):
+    return sorted(_get(path).mods)
+
+
+def read(path, name):
+    """Bytes of a file inside the archive, e.g. read('sd:/python/lib/pip.zip', 'pip/py.typed')."""
+    try:
+        return _get(path).read(name)
+    except KeyError:
+        raise FileNotFoundError(name)

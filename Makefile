@@ -839,7 +839,7 @@ SO_PY_TARGETS := \
     $(SO_OUT_DIR)/mmap.py \
     $(SO_OUT_DIR)/_wii_proc.py \
     $(SO_OUT_DIR)/_wii_osext.py \
-    $(SO_OUT_DIR)/_wii_ramzip.py \
+    $(SO_OUT_DIR)/ramzip.py \
     $(SO_OUT_DIR)/wiipath.py
 
 so-modules: $(SO_TARGETS) $(SO_PY_TARGETS) bin-modules
@@ -989,8 +989,8 @@ $(SO_OUT_DIR)/_wii_osext.py: $(MAKEFILE_DIR)Modules/_wii_osext.py
 	@mkdir -p $(SO_OUT_DIR)
 	cp $< $@
 
-# zip archives of .pyc (pip.zip, ...) served from RAM, installed at start-up (Modules/_wii_ramzip.py)
-$(SO_OUT_DIR)/_wii_ramzip.py: $(MAKEFILE_DIR)Modules/_wii_ramzip.py
+# zip archives of .pyc (pip.zip, ...) served from RAM: `import ramzip` (Modules/ramzip.py), lib/*.zip at start-up
+$(SO_OUT_DIR)/ramzip.py: $(MAKEFILE_DIR)Modules/ramzip.py
 	@mkdir -p $(SO_OUT_DIR)
 	cp $< $@
 
