@@ -520,3 +520,24 @@ fchown (int fd, uid_t u, gid_t g)
   (void) fd; (void) u; (void) g;
   return 0;
 }
+
+/* getcwd(): gnulib's replacement walks ".." upwards and cannot know the device, so "pwd" printed
+ * "/python/tmp" instead of "sd:/python/tmp".  libsysbase's getcwd() returns the path with the device,
+ * so rpl_getcwd() (what unistd.h maps getcwd to) just handles the NULL-buffer forms around it. */
+#undef getcwd
+char *
+rpl_getcwd (char *buf, size_t size)
+{
+  char *r;
+  if (buf)
+    return size ? getcwd (buf, size) : (errno = EINVAL, (char *) NULL);
+  if (!size)
+    size = 1024;
+  buf = malloc (size);
+  if (!buf)
+    return NULL;
+  r = getcwd (buf, size);
+  if (!r)
+    free (buf);
+  return r;
+}

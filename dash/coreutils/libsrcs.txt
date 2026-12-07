@@ -136,7 +136,6 @@ full-read.c
 full-write.c
 futimens.c
 getaddrinfo.c
-getcwd.c
 getcwd-lgpl.c
 getdelim.c
 getgroups.c
