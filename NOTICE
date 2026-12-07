@@ -1,0 +1,59 @@
+Python for the Nintendo Wii -- NOTICE
+=====================================
+
+This project is a port of CPython 3.15.0a7 to the Nintendo Wii (devkitPPC / libogc).  It is a derivative
+work of Python.
+
+Upstream license
+----------------
+Python itself is licensed under the Python Software Foundation License Version 2.  The complete text,
+including "Copyright (c) 2001 Python Software Foundation; All Rights Reserved" and the licenses of the
+software that CPython incorporates, is in the file LICENSE and is retained unchanged.
+
+License of the Wii port
+-----------------------
+All files that were added to or changed in this tree for the Wii port (see the summary below) are
+Copyright (c) 2026 the Wii port contributors and are made available under the same terms as Python itself,
+the Python Software Foundation License Version 2 (file LICENSE), unless a file says otherwise.  Third-party
+components that are part of this tree or are linked into the binaries keep their own licenses: see
+THIRD_PARTY.md.
+
+Summary of the changes made to Python
+-------------------------------------
+(Clause 3 of the PSF License Agreement.  This is a summary, not a complete list; the complete list of
+changes is the revision history of this tree.)
+
+Build and configuration
+  * A hand-written top-level Makefile cross-compiles libpython3.15.a with devkitPPC (no autoconf run on
+    the Wii side); pyconfig.h, config.site and Modules/Setup.local are patched for the Wii.
+  * A reduced set of frozen modules; most of the standard library is loaded from the SD card or USB device.
+
+Interpreter core
+  * Python/pylifecycle.c: Py_Init_Custom() (device selection sd:/ usb:, directory layout {dev}:/python/lib,
+    start-up patches that make os, os.path and importlib Wii-aware, replacement of os.system, os.getpid,
+    os.kill, os.waitpid, os.exec*, os.pipe, os.link and others).
+  * Python/import.c, sysmodule.c, fileutils.c, ceval_gil.c, pystate.c, posix_stubs.c, bootstrap_hash.c
+    (random source from the PowerPC timebase), thread_pthread.h (Wii threads), Objects/obmalloc.c and
+    fileobject.c, Lib/importlib/_bootstrap_external.py (device-prefixed paths), Lib/subprocess.py (Popen on
+    top of the in-process process layer).
+  * Modules/wii_pmalloc.c: private heap for emulated processes.
+
+New modules and libraries
+  * wiitools (Modules/wiitoolsmodule.c): video, input, file system, network, HTTP, PNG and system access;
+    wiitools.pyi documents the API.
+  * Modules/_ssl_wii.c (ssl on mbedTLS), socketmodule.c, selectmodule_wii.c, wii_socket_stubs.c.
+  * Modules/_wii_proc.py (subprocess, shell and process layer), _wii_osext.py (os functions and constants
+    that the Wii lacks, with the behaviour of Linux on a FAT volume), wiipath.py (sd:/ paths), ramzip.py
+    (zip archives of .pyc served from RAM), _hashlib_wii.py, mmap_wii.py.
+  * dlfcn/: ELF loader for .so modules and native programs, program spawning, emulated processes with a
+    real os.fork() (MMU address spaces), pipes, memfd and eventfd, durable trace log.
+  * bitmap/ (text renderer), Modules/lodepng/ (PNG), wiibin/ (native programs), dash/ (a small shell) and
+    dash/coreutils/ (a trimmed copy of GNU coreutils and gnulib for the Wii).
+  * Tools/wii/ (pip extractor and patches, symbol map signing) and wiitest/ (test application).
+
+Binary distribution
+-------------------
+The Wii executable (.dol) is statically linked with GNU gdbm and its compatibility library, which are
+licensed under the GNU General Public License.  A .dol built that way is therefore distributed under the
+terms of the GPL and its source (this tree) must be offered with it.  The GNU coreutils programs in
+dash/coreutils/ are licensed under the GPLv3 or later and run as separate programs.

@@ -393,8 +393,9 @@ Copyright © 1991-1995 Stichting Mathematisch Centrum.  All rights reserved.
 See the  [LICENSE](./LICENSE) for information on the history of this software, terms & conditions for usage, and a
 DISCLAIMER OF ALL WARRANTIES.
 
-This Python distribution contains *no* GNU General Public License (GPL) code,
-so it may be used in proprietary projects.  There are interfaces to some GNU
-code but these are entirely optional.
+Upstream CPython contains no GNU General Public License (GPL) code.  **This Wii port does:** the Wii
+executable is linked with GNU gdbm (GPL) and the tree contains GNU coreutils/gnulib (GPLv3 or later) for the
+native programs.  See [NOTICE](./NOTICE) (license of the Wii port, summary of the changes made to Python,
+binary distribution) and [THIRD_PARTY.md](./THIRD_PARTY.md) (all third-party components and their licenses).
 
 All trademarks referenced herein are property of their respective holders.
