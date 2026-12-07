@@ -3581,6 +3581,238 @@ def _print_results():
     wait_a()
 
 
+def test_ramzip():
+    """Zip archives of .pyc served from RAM (Modules/ramzip.py): own zip built on the card, the
+    explicit API, the number of SD accesses, and pip.zip (installed automatically at start-up)."""
+    section("ramzip (zip import from RAM)")
+    import traceback, os, sys, time, builtins, io, marshal
+
+    def step(name, fn):
+        print("  " + name + " ...")
+        _sync_log()
+        try:
+            r = fn()
+            ok(name, r if r is not None else "")
+        except Exception as e:
+            fail(name, e)
+            print(traceback.format_exc())
+
+    # opens of any file (open() and io.open_code) are recorded: the zip must be read ONCE
+    opens = []
+    _open, _open_code = builtins.open, io.open_code
+
+    def spy_open(f, *a, **k):
+        opens.append(str(f))
+        return _open(f, *a, **k)
+
+    def spy_open_code(p):
+        opens.append(str(p))
+        return _open_code(p)
+
+    def zip_opens(path):
+        return sum(1 for o in opens if o == path)
+
+    work = sys.prefix + "/tmp/ramzip_t"
+    zpath = work + "/rzlib.zip"
+    state = {}
+
+    def t_import():
+        import ramzip
+        state["rz"] = ramzip
+        return "ramzip from " + str(getattr(ramzip, "__file__", "?"))
+
+    def t_build():
+        import zipfile, importlib._bootstrap_external as be, shutil
+        try:
+            shutil.rmtree(work)
+        except OSError:
+            pass
+        os.makedirs(work)
+        def pyc(src, name):
+            return be._code_to_timestamp_pyc(compile(src, name, "exec"), 0, 0)
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            z.writestr("rzlib/__init__.pyc", pyc("X = 42\ndef hi():\n    return 'hello from the zip'\n", "rzlib/__init__.py"))
+            z.writestr("rzlib/sub.pyc", pyc("Y = 'sub'\n", "rzlib/sub.py"))
+            for i in range(10):
+                z.writestr("rzlib/m%d.pyc" % i, pyc("V = %d\n" % i, "rzlib/m%d.py" % i))
+            z.writestr("rzlib/res/data.txt", "resource text\n")
+            z.writestr("rzbad/__init__.pyc", b"\0\0\0\0" + b"\0" * 12)       # wrong magic number
+        return "%d bytes" % os.path.getsize(zpath)
+
+    def t_install():
+        rz = state["rz"]
+        assert rz.install(zpath) == zpath
+        assert rz.install(zpath) == zpath                      # a second install does nothing
+        assert zpath in rz.installed()
+        mods = rz.modules(zpath)
+        assert "rzlib" in mods and "rzlib.sub" in mods and "rzlib.m9" in mods, mods
+        return "%d modules" % len(mods)
+
+    def t_import_pkg():
+        import rzlib, rzlib.sub
+        assert rzlib.hi() == "hello from the zip" and rzlib.X == 42 and rzlib.sub.Y == "sub"
+        assert rzlib.__file__ == zpath + "/rzlib/__init__.pyc", rzlib.__file__
+        assert rzlib.__path__ == [zpath + "/rzlib"], rzlib.__path__
+        assert rzlib.__spec__.loader.__class__.__name__ == "_Loader"
+        return rzlib.__file__
+
+    def t_sd_accesses():
+        rz = state["rz"]
+        rz.preload(zpath)                                      # the one big read
+        builtins.open = spy_open
+        io.open_code = spy_open_code
+        try:
+            import importlib
+            n0 = len(opens)
+            for i in range(10):
+                importlib.import_module("rzlib.m%d" % i)
+            assert zip_opens(zpath) == 0 and len(opens) == n0, opens[n0:]
+        finally:
+            builtins.open = _open
+            io.open_code = _open_code
+        return "10 imports, no file opened"
+
+    def t_data():
+        rz = state["rz"]
+        assert rz.read(zpath, "rzlib/res/data.txt") == b"resource text\n"
+        from importlib.resources import files
+        assert files("rzlib").joinpath("res/data.txt").read_text() == "resource text\n"
+        import rzlib
+        assert rzlib.__spec__.loader.get_data(zpath + "/rzlib/res/data.txt") == b"resource text\n"
+        try:
+            rz.read(zpath, "rzlib/nothing")
+            raise AssertionError("no error for a missing file")
+        except FileNotFoundError:
+            pass
+        return "read(), importlib.resources, get_data()"
+
+    def t_release():
+        rz = state["rz"]
+        rz.release(zpath)
+        sys.modules.pop("rzlib.m0", None)
+        builtins.open = spy_open
+        try:
+            n0 = len(opens)
+            import rzlib.m0                                     # reads the archive again
+            assert rzlib.m0.V == 0
+            assert zip_opens(zpath) == 1, opens[n0:]
+            sys.modules.pop("rzlib.m1", None)
+            import rzlib.m1
+            assert zip_opens(zpath) == 1, opens[n0:]            # and only once
+        finally:
+            builtins.open = _open
+        return "re-read once after release()"
+
+    def t_errors():
+        rz = state["rz"]
+        rz.install(zpath)
+        for bad in (work + "/missing.zip",):
+            try:
+                rz.install(bad)
+                raise AssertionError("install of a missing file worked")
+            except OSError:
+                pass
+        junk = work + "/junk.zip"
+        with open(junk, "wb") as f:
+            f.write(b"this is not a zip file")
+        try:
+            rz.install(junk)
+            raise AssertionError("install of a non-zip worked")
+        except ValueError:
+            pass
+        try:
+            import rzbad
+            raise AssertionError("bad magic number accepted")
+        except ImportError:
+            pass
+        try:
+            rz.preload(work + "/never-installed.zip")
+            raise AssertionError("preload of an unknown archive worked")
+        except ValueError:
+            pass
+        return "missing file, non-zip, bad magic, unknown archive"
+
+    def t_uninstall():
+        rz = state["rz"]
+        rz.uninstall(zpath)
+        assert zpath not in rz.installed()
+        try:
+            rz.read(zpath, "rzlib/res/data.txt")
+            raise AssertionError("read after uninstall worked")
+        except ValueError:
+            pass
+        sys.modules.pop("rzlib.m5", None)
+        try:
+            import rzlib.m5            # the standard zipimport (path hook) may still find it, but not ramzip
+            assert rzlib.m5.__spec__.loader.__class__.__name__ != "_Loader", "ramzip loader still used"
+        except ImportError:
+            pass
+        import rzlib
+        assert rzlib.hi() == "hello from the zip"                # already imported: stays
+        return "importer gone, imported modules stay"
+
+    def t_pip_zip():
+        rz = state["rz"]
+        pz = sys.prefix + "/lib/pip.zip"
+        if not os.path.exists(pz):
+            return "no " + pz + " (skipped)"
+        assert pz in rz.installed(), rz.installed()
+        h0 = w.heap_info()
+        t0 = time.time()
+        import pip
+        assert pip.__file__.startswith(pz + "/"), pip.__file__
+        builtins.open = spy_open
+        io.open_code = spy_open_code
+        try:
+            n0 = len(opens)
+            from pip._internal.cli.main import main
+            import pip._internal.commands, pip._internal.network.session   # many modules
+            assert zip_opens(pz) == 0, opens[n0:]
+        finally:
+            builtins.open = _open
+            io.open_code = _open_code
+        h1 = w.heap_info()
+        return "pip %s from %s in %.1f s, heap +%.1f MB, no zip access" % (
+            pip.__version__, pz, time.time() - t0, (h1[0] - h0[0]) / 1048576.0)
+
+    def t_pip_certifi():
+        pz = sys.prefix + "/lib/pip.zip"
+        if not os.path.exists(pz):
+            return "skipped"
+        from importlib.resources import files
+        data = files("pip._vendor.certifi").joinpath("cacert.pem").read_bytes()
+        assert data.startswith(b"#") or b"BEGIN CERTIFICATE" in data[:4000]
+        return "cacert.pem from the zip: %d bytes" % len(data)
+
+    def t_pip_list():
+        pz = sys.prefix + "/lib/pip.zip"
+        if not os.path.exists(pz):
+            return "skipped"
+        t0 = time.time()
+        rc = _pip_run(["list", "--disable-pip-version-check"])
+        assert rc == 0, "pip list returned %r" % (rc,)
+        return "pip list from the zip in %.1f s, heap used %.1f MB" % (
+            time.time() - t0, w.heap_info()[0] / 1048576.0)
+
+    step("import ramzip", t_import)
+    step("build a zip of .pyc on the card", t_build)
+    step("install()", t_install)
+    step("import package + submodule", t_import_pkg)
+    step("preload + imports without SD access", t_sd_accesses)
+    step("read(), resources, get_data()", t_data)
+    step("release() + one re-read", t_release)
+    step("error cases", t_errors)
+    step("uninstall()", t_uninstall)
+    step("pip.zip: imports without SD access", t_pip_zip)
+    step("pip.zip: certifi resource", t_pip_certifi)
+    step("pip.zip: pip list", t_pip_list)
+    try:
+        import shutil
+        shutil.rmtree(work)
+    except Exception:
+        pass
+
+
 def _run_single(fn):
     global _pass, _fail, _errors
     _pass = 0
@@ -4898,6 +5130,7 @@ MENU = [
     ("os.fork Diagnose", lambda: _run_single(test_fork_diag)),
     ("os.pipe", lambda: _run_single(test_pipe)),
     ("os extras (_wii_osext)", lambda: _run_single(test_osext)),
+    ("ramzip (zip import from RAM)", lambda: _run_single(test_ramzip)),
     ("MMU address spaces", lambda: _run_single(test_mmu)),
     ("paths (sd:/ drives)", lambda: _run_single(test_paths)),
     ("stress (hostile children)", lambda: _run_single(test_stress)),
