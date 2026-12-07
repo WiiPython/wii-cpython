@@ -6016,6 +6016,24 @@ static PyObject* wt_memfd_create(PyObject *self, PyObject *args)
     return PyLong_FromLong(fd);
 }
 
+/* eventfd(initval, flags) -> fd (os.eventfd is built on it; flags: 1 = EFD_SEMAPHORE, 0x800 = EFD_NONBLOCK) */
+static PyObject* wt_eventfd(PyObject *self, PyObject *args)
+{
+    unsigned int initval;
+    int flags = 0, fd;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "I|i", &initval, &flags))
+        return NULL;
+    Py_BEGIN_ALLOW_THREADS
+    fd = wii_eventfd_create(initval, flags);
+    Py_END_ALLOW_THREADS
+    if (fd < 0) {
+        errno = -fd;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    return PyLong_FromLong(fd);
+}
+
 /* ---- real fork() (dlfcn/wii_fork.c) ---------------------------------------------- */
 static PyObject* wt_fork_available(PyObject *self, PyObject *args)
 {
@@ -6188,6 +6206,7 @@ static PyMethodDef wiitools_methods[] = {
     {"mmu_ea_read", wt_mmu_ea_read, METH_VARARGS, "mmu_ea_read(offset, n) -> bytes : read through the effective address (calling thread's view; OSError ENXIO if not attached)"},
     {"statvfs", wt_statvfs, METH_VARARGS, "statvfs(path) -> (bsize, frsize, blocks, bfree, bavail, files, ffree, favail, flag, namemax, fsid) (used for os.statvfs)"},
     {"memfd_create", wt_memfd_create, METH_NOARGS, "memfd_create() -> fd : anonymous file in RAM (used for os.memfd_create)"},
+    {"eventfd", wt_eventfd, METH_VARARGS, "eventfd(initval, flags=0) -> fd : counter descriptor (used for os.eventfd; flags 1 = semaphore, 0x800 = nonblock)"},
     {"pipe", wt_pipe, METH_NOARGS, "pipe() -> (read_fd, write_fd) : anonymous pipe (used for os.pipe)"},
     {"putenv", wt_putenv, METH_VARARGS, "putenv(key, value) : set a libc environment variable (used for os.putenv)"},
     {"unsetenv", wt_unsetenv, METH_VARARGS, "unsetenv(key) : remove a libc environment variable (used for os.unsetenv)"},

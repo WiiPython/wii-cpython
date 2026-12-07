@@ -8,6 +8,7 @@ What is NOT emulated (no sensible meaning on the Wii): pipe/dup, pseudo terminal
 namespaces, eventfd/timerfd/memfd, xattr, mkfifo/mknod, splice, statvfs, sched_*, nice.
 """
 import os
+import sys
 import _thread
 
 _seek_lock = _thread.allocate_lock()
@@ -447,6 +448,115 @@ def killpg(pgid, signal, /):
     return os.kill(pgid, signal)
 
 
+# ---- scheduler / CPU affinity -----------------------------------------------------
+# The Wii has one CPU and a priority-based LWP scheduler.  The POSIX scheduling policy and
+# parameter are only remembered per process id (setting them changes nothing), the
+# affinity is always {0}.
+EXPORTS.update({'SCHED_OTHER': 0, 'SCHED_FIFO': 1, 'SCHED_RR': 2, 'SCHED_BATCH': 3,
+                'SCHED_IDLE': 5, 'SCHED_RESET_ON_FORK': 0x40000000})
+_SCHED_RANGE = {0: (0, 0), 1: (1, 99), 2: (1, 99), 3: (0, 0), 5: (0, 0)}
+_sched = {}                  # pid -> (policy, priority)
+
+
+class sched_param(tuple):
+    """Scheduling parameter; only sched_priority exists."""
+    __slots__ = ()
+    n_fields = 1
+    n_sequence_fields = 1
+    n_unnamed_fields = 0
+
+    def __new__(cls, sched_priority):
+        return tuple.__new__(cls, (int(sched_priority),))
+
+    sched_priority = property(lambda self: self[0])
+
+    def __repr__(self):
+        return 'os.sched_param(sched_priority=%d)' % self[0]
+
+
+EXPORTS['sched_param'] = sched_param
+
+
+def _sched_pid(pid):
+    me = os.getpid()
+    if pid == 0 or pid == me:
+        return me
+    if not isinstance(pid, int) or pid < 0:
+        raise OSError(22, 'Invalid argument')
+    os.kill(pid, 0)                       # ProcessLookupError for an unknown pid
+    return pid
+
+
+@_export
+def sched_get_priority_min(policy):
+    try:
+        return _SCHED_RANGE[policy & ~0x40000000][0]
+    except KeyError:
+        raise OSError(22, 'Invalid argument') from None
+
+
+@_export
+def sched_get_priority_max(policy):
+    try:
+        return _SCHED_RANGE[policy & ~0x40000000][1]
+    except KeyError:
+        raise OSError(22, 'Invalid argument') from None
+
+
+@_export
+def sched_getscheduler(pid):
+    return _sched.get(_sched_pid(pid), (0, 0))[0]
+
+
+@_export
+def sched_getparam(pid):
+    return sched_param(_sched.get(_sched_pid(pid), (0, 0))[1])
+
+
+def _sched_set(pid, policy, param):
+    pid = _sched_pid(pid)
+    lo, hi = _SCHED_RANGE.get(policy & ~0x40000000, (None, None))
+    if lo is None:
+        raise OSError(22, 'Invalid argument')
+    prio = param[0] if isinstance(param, tuple) else param.sched_priority
+    if not lo <= prio <= hi:
+        raise OSError(22, 'Invalid argument')
+    _sched[pid] = (policy, prio)
+
+
+@_export
+def sched_setscheduler(pid, policy, param, /):
+    _sched_set(pid, policy, param)
+
+
+@_export
+def sched_setparam(pid, param, /):
+    pid = _sched_pid(pid)
+    _sched_set(pid, _sched.get(pid, (0, 0))[0], param)
+
+
+@_export
+def sched_rr_get_interval(pid):
+    _sched_pid(pid)
+    return 0.01                           # libogc time slice (10 ms)
+
+
+@_export
+def sched_getaffinity(pid):
+    _sched_pid(pid)
+    return {0}
+
+
+@_export
+def sched_setaffinity(pid, mask, /):
+    _sched_pid(pid)
+    mask = set(mask)
+    if not mask:
+        raise OSError(22, 'Invalid argument')
+    if mask != {0}:
+        raise OSError(22, 'Invalid argument')
+
+
 # ---- spawning ---------------------------------------------------------------------
 def _spawn(search, path, argv, env, file_actions, setpgroup, resetids, setsid,
            setsigmask, setsigdef, scheduler):
@@ -470,3 +580,74 @@ def posix_spawnp(path, argv, env, /, *, file_actions=None, setpgroup=None, reset
                  setsid=False, setsigmask=(), setsigdef=(), scheduler=None):
     return _spawn(True, path, argv, env, file_actions, setpgroup, resetids, setsid,
                   setsigmask, setsigdef, scheduler)
+
+
+# ---- waitid -----------------------------------------------------------------------
+EXPORTS.update({'P_ALL': 0, 'P_PID': 1, 'P_PGID': 2})
+import collections
+_waitid_result = collections.namedtuple(
+    'waitid_result', 'si_pid si_uid si_signo si_status si_code')
+_waitid_result.__module__ = 'os'
+EXPORTS['waitid_result'] = _waitid_result
+
+
+@_export
+def waitid(idtype, id, options, /):
+    """Built on os.waitpid: P_ALL waits for any child, P_PID / P_PGID for the child `id` (a process
+    group is one process).  WNOHANG returns None while the child is still running.  WNOWAIT cannot
+    leave the child waitable, so it is accepted but the child is reaped."""
+    if idtype not in (0, 1, 2):
+        raise ValueError('invalid idtype')
+    if not options & (4 | 2 | 8):                # WEXITED | WSTOPPED | WCONTINUED
+        raise OSError(22, 'Invalid argument')
+    pid = -1 if idtype == 0 else id
+    r = os.waitpid(pid, 1 if options & 1 else 0)  # WNOHANG = 1
+    if not r or r[0] == 0:
+        return None
+    cpid, status = r
+    if os.WIFEXITED(status):
+        code, st = 1, os.WEXITSTATUS(status)       # CLD_EXITED
+    else:
+        code, st = (3 if os.WCOREDUMP(status) else 2), os.WTERMSIG(status)   # CLD_DUMPED / CLD_KILLED
+    return _waitid_result(cpid, getuid(), 17, st, code)   # SIGCHLD = 17
+
+
+# ---- getrandom --------------------------------------------------------------------
+EXPORTS.update({'GRND_NONBLOCK': 1, 'GRND_RANDOM': 2})
+
+
+@_export
+def getrandom(size, flags=0):
+    """Random bytes from os.urandom (there is no separate blocking pool on the Wii)."""
+    if size < 0:
+        raise ValueError('negative argument not allowed')
+    if flags & ~(1 | 2):
+        raise OSError(22, 'Invalid argument')
+    return os.urandom(size)
+
+
+# ---- eventfd ----------------------------------------------------------------------
+EXPORTS.update({'EFD_CLOEXEC': 0x80000, 'EFD_NONBLOCK': 0x800, 'EFD_SEMAPHORE': 1})
+
+
+@_export
+def eventfd(initval, flags=0):
+    """Counter descriptor (dlfcn/wii_pipe.c).  read()/write() move 8 bytes in native byte order."""
+    if initval < 0 or initval > 0xffffffff:
+        raise OverflowError('initval out of range')
+    if flags & ~(0x80000 | 0x800 | 1):
+        raise OSError(22, 'Invalid argument')
+    import wiitools
+    return wiitools.eventfd(initval, flags & (0x800 | 1))
+
+
+@_export
+def eventfd_read(fd):
+    return int.from_bytes(os.read(fd, 8), sys.byteorder)
+
+
+@_export
+def eventfd_write(fd, value):
+    if value < 0 or value > 0xfffffffffffffffe:
+        raise OverflowError('value out of range')
+    os.write(fd, int(value).to_bytes(8, sys.byteorder))

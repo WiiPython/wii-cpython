@@ -43,9 +43,15 @@ typedef struct {                   /* the fileStruct of one open() (pipe end or 
     unsigned char *mbuf;           /* memfd: contents                                      */
     size_t msize, mcap;            /* memfd: file size, allocated bytes                    */
     off_t mpos;                    /* memfd: file offset (shared by dup()ed descriptors)   */
+    unsigned long long ev;         /* eventfd: the counter                                 */
+    int evflags;                   /* eventfd: EFD_SEMAPHORE / EFD_NONBLOCK                */
 } pfile_t;
 #define KIND_PIPE   0
 #define KIND_MEMFD  1
+#define KIND_EVENT  2              /* eventfd: lives on the memfd device                   */
+#define EV_SEMAPHORE 1
+#define EV_NONBLOCK  0x800
+#define EV_MAX       0xfffffffffffffffeULL
 
 typedef struct {                   /* registry: descriptor number -> pipe end              */
     pfile_t *fs;                   /* NULL = free                                          */
@@ -221,9 +227,12 @@ static int mm_open(struct _reent *r, void *fs, const char *path, int flags, int 
 {
     pfile_t *f = fs;
     (void)path; (void)flags; (void)mode;
-    if (!g_open_req || g_open_req->kind != KIND_MEMFD) { r->_errno = ENOENT; return -1; }
+    if (!g_open_req || (g_open_req->kind != KIND_MEMFD && g_open_req->kind != KIND_EVENT)) {
+        r->_errno = ENOENT;
+        return -1;
+    }
     memset(f, 0, sizeof *f);
-    f->kind = KIND_MEMFD;
+    f->kind = g_open_req->kind;
     g_open_req->fs = f;
     g_open_req = NULL;
     return 0;
@@ -264,7 +273,22 @@ static ssize_t mm_read(struct _reent *r, void *fd, char *ptr, size_t len)
 {
     pfile_t *f = fd;
     size_t n = 0;
-    (void)r;
+    if (f->kind == KIND_EVENT) {                 /* eventfd: 8 bytes, blocks while the counter is 0 */
+        unsigned long long v;
+        if (len < 8) { r->_errno = EINVAL; return -1; }
+        LWP_MutexLock(g_mm);
+        while (f->ev == 0) {
+            if (f->evflags & EV_NONBLOCK) { LWP_MutexUnlock(g_mm); r->_errno = EAGAIN; return -1; }
+            LWP_MutexUnlock(g_mm);
+            usleep(1000);
+            LWP_MutexLock(g_mm);
+        }
+        if (f->evflags & EV_SEMAPHORE) { v = 1; f->ev--; }
+        else { v = f->ev; f->ev = 0; }
+        LWP_MutexUnlock(g_mm);
+        memcpy(ptr, &v, 8);                      /* native (big endian) byte order, like Linux */
+        return 8;
+    }
     LWP_MutexLock(g_mm);
     if ((size_t)f->mpos < f->msize) {
         n = f->msize - (size_t)f->mpos;
@@ -280,6 +304,22 @@ static ssize_t mm_write(struct _reent *r, void *fd, const char *ptr, size_t len)
 {
     pfile_t *f = fd;
     size_t end = (size_t)f->mpos + len;
+    if (f->kind == KIND_EVENT) {                 /* eventfd: add an 8 byte value to the counter */
+        unsigned long long v;
+        if (len < 8) { r->_errno = EINVAL; return -1; }
+        memcpy(&v, ptr, 8);
+        if (v == 0xffffffffffffffffULL) { r->_errno = EINVAL; return -1; }
+        LWP_MutexLock(g_mm);
+        while (f->ev > EV_MAX - v) {             /* would overflow: wait for a reader */
+            if (f->evflags & EV_NONBLOCK) { LWP_MutexUnlock(g_mm); r->_errno = EAGAIN; return -1; }
+            LWP_MutexUnlock(g_mm);
+            usleep(1000);
+            LWP_MutexLock(g_mm);
+        }
+        f->ev += v;
+        LWP_MutexUnlock(g_mm);
+        return 8;
+    }
     if (len == 0) return 0;
     LWP_MutexLock(g_mm);
     if (mm_reserve(f, end) < 0) {
@@ -298,6 +338,7 @@ static off_t mm_seek(struct _reent *r, void *fd, off_t pos, int dir)
 {
     pfile_t *f = fd;
     off_t base, np;
+    if (f->kind == KIND_EVENT) { r->_errno = ESPIPE; return -1; }
     LWP_MutexLock(g_mm);
     base = dir == 1 ? f->mpos : dir == 2 ? (off_t)f->msize : 0;
     np = base + pos;
@@ -327,7 +368,7 @@ static int mm_fstat(struct _reent *r, void *fd, struct stat *st)
 static int mm_ftruncate(struct _reent *r, void *fd, off_t len)
 {
     pfile_t *f = fd;
-    if (len < 0) { r->_errno = EINVAL; return -1; }
+    if (len < 0 || f->kind == KIND_EVENT) { r->_errno = EINVAL; return -1; }
     LWP_MutexLock(g_mm);
     if ((size_t)len > f->msize && mm_reserve(f, (size_t)len) < 0) {
         LWP_MutexUnlock(g_mm);
@@ -359,7 +400,19 @@ static const devoptab_t g_mtab = {
 };
 
 /* ---- API --------------------------------------------------------------------------- */
+static int memdev_create(int kind, unsigned long long ev, int evflags);
+
 int wii_memfd_create(void)
+{
+    return memdev_create(KIND_MEMFD, 0, 0);
+}
+
+int wii_eventfd_create(unsigned int initval, int flags)
+{
+    return memdev_create(KIND_EVENT, initval, flags & (EV_SEMAPHORE | EV_NONBLOCK));
+}
+
+static int memdev_create(int kind, unsigned long long ev, int evflags)
 {
     open_req_t req;
     int fd, err, pid = wii_proc_pid();
@@ -372,7 +425,7 @@ int wii_memfd_create(void)
         g_mdev = AddDevice(&g_mtab);
         if (g_mdev < 0) return -ENOMEM;
     }
-    req.kind = KIND_MEMFD;
+    req.kind = kind;
     req.p = NULL;
     req.end = 0;
     req.fs = NULL;
@@ -386,6 +439,8 @@ int wii_memfd_create(void)
     UNLOCK(level);
     if (fd < 0) return -err;
     if (fd >= MAXFD || !req.fs) { REAL_CLOSE(fd); return -EMFILE; }
+    req.fs->ev = ev;
+    req.fs->evflags = evflags;
     LOCK(level);
     memset(&g_fd[fd], 0, sizeof g_fd[0]);
     g_fd[fd].fs = req.fs;
@@ -462,6 +517,12 @@ int wii_pipe_poll(int fd, int events)
     LOCK(level);
     e = entry(fd);
     if (!e) { UNLOCK(level); return -1; }
+    if (e->fs->kind == KIND_EVENT) {            /* eventfd: readable while the counter is > 0 */
+        if (e->fs->ev > 0) rev |= WII_PIPE_IN;
+        if (e->fs->ev < EV_MAX) rev |= WII_PIPE_OUT;
+        UNLOCK(level);
+        return rev & events;
+    }
     if (e->fs->kind == KIND_MEMFD) {            /* like a regular file: always ready */
         UNLOCK(level);
         return events & (WII_PIPE_IN | WII_PIPE_OUT);

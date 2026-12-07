@@ -2699,6 +2699,77 @@ def test_osext():
         return "write/seek/read/ftruncate/dup/256 KB/fdopen"
     step("memfd_create", t_memfd)
 
+    def t_sched():
+        assert os.sched_getscheduler(0) == os.SCHED_OTHER
+        assert os.sched_getparam(0).sched_priority == 0
+        assert os.sched_get_priority_min(os.SCHED_FIFO) == 1
+        assert os.sched_get_priority_max(os.SCHED_RR) == 99
+        assert os.sched_get_priority_max(os.SCHED_OTHER) == 0
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(5))
+        assert os.sched_getscheduler(os.getpid()) == os.SCHED_FIFO
+        assert os.sched_getparam(0) == os.sched_param(5)
+        os.sched_setparam(0, os.sched_param(7))
+        assert os.sched_getparam(0).sched_priority == 7
+        for bad in (lambda: os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(3)),
+                    lambda: os.sched_get_priority_max(99),
+                    lambda: os.sched_setaffinity(0, [1])):
+            try:
+                bad()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("bad argument accepted")
+        os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+        assert os.sched_getaffinity(0) == {0}
+        os.sched_setaffinity(0, [0])
+        assert 0 < os.sched_rr_get_interval(0) < 1
+        return "policy/param/limits/affinity/rr_interval"
+    step("sched_*", t_sched)
+
+    def t_getrandom():
+        a, b = os.getrandom(16), os.getrandom(16, os.GRND_NONBLOCK)
+        assert len(a) == 16 and len(b) == 16 and a != b
+        assert os.getrandom(0) == b""
+        try:
+            os.getrandom(-1)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("negative size accepted")
+        return "16 bytes, flags, errors"
+    step("getrandom", t_getrandom)
+
+    def t_eventfd():
+        import select
+        fd = os.eventfd(3, os.EFD_NONBLOCK)
+        assert os.eventfd_read(fd) == 3
+        try:
+            os.eventfd_read(fd)
+        except OSError as e:
+            assert e.errno == 11, e              # EAGAIN: counter is 0
+        else:
+            raise AssertionError("read of an empty counter did not fail")
+        os.eventfd_write(fd, 5)
+        os.eventfd_write(fd, 7)
+        r, w, x = select.select([fd], [], [], 0)
+        assert r == [fd], (r, w, x)
+        assert os.eventfd_read(fd) == 12
+        r, w, x = select.select([fd], [], [], 0)
+        assert r == [], r
+        os.close(fd)
+        sem = os.eventfd(2, os.EFD_SEMAPHORE | os.EFD_NONBLOCK)
+        assert (os.eventfd_read(sem), os.eventfd_read(sem)) == (1, 1)
+        os.close(sem)
+        blk = os.eventfd(0)                      # blocking: a thread wakes the reader up
+        import threading
+        threading.Timer(0.2, os.eventfd_write, (blk, 9)).start()
+        t0 = time.time()
+        assert os.eventfd_read(blk) == 9
+        assert time.time() - t0 >= 0.1
+        os.close(blk)
+        return "counter/nonblock/select/semaphore/blocking read"
+    step("eventfd", t_eventfd)
+
     try:
         import wiitools as wt
         can_fork = wt.fork_available()
@@ -2718,6 +2789,23 @@ def test_osext():
         assert p == pid and os.WIFSIGNALED(st) and os.WTERMSIG(st) == 9, (p, st)
         return "killpg + wait4 (killed by signal 9)"
     step("killpg / wait4", t_killpg)
+
+    def t_waitid():
+        pid = os.fork()
+        if pid == 0:
+            os._exit(7)
+        r = os.waitid(os.P_PID, pid, os.WEXITED)
+        assert (r.si_pid, r.si_status, r.si_code) == (pid, 7, os.CLD_EXITED), r
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(60)
+            os._exit(0)
+        assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG) is None
+        os.kill(pid, signal.SIGKILL)
+        r = os.waitid(os.P_ALL, 0, os.WEXITED)
+        assert (r.si_pid, r.si_status, r.si_code) == (pid, 9, os.CLD_KILLED), r
+        return "waitid exited/WNOHANG/killed"
+    step("waitid", t_waitid)
 
     def t_memfd_fork():
         fd = os.memfd_create("shared")

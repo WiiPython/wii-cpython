@@ -1172,6 +1172,14 @@ def memfd_create() -> int:
     the last close.  No mmap, no sealing."""
     ...
 
+def eventfd(initval: int, flags: int = 0) -> int:
+    """Returns the fd of a new event counter (backs os.eventfd).  write() of 8 bytes adds to the
+    64 bit counter, read() of 8 bytes returns it and resets it to 0 (flags & 1 = EFD_SEMAPHORE:
+    returns 1 and decrements).  read() blocks while the counter is 0 (flags & 0x800 =
+    EFD_NONBLOCK: OSError EAGAIN).  select/poll see it readable while the counter is > 0.
+    Native (big endian) byte order, no lseek."""
+    ...
+
 # --------------- Pipes ---------------
 def pipe() -> tuple[int, int]:
     """Anonymous pipe (backs os.pipe): returns (read_fd, write_fd).  16 KB buffer, blocking

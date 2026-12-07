@@ -31,6 +31,11 @@ int wii_pipe_create(int fds[2]);
  * It is registered like a pipe descriptor, so with os.fork() close() needs the same wraps. */
 int wii_memfd_create(void);
 
+/* eventfd: a descriptor with a 64 bit counter.  write() of 8 bytes adds, read() of 8 bytes returns
+ * (and clears, or with EFD_SEMAPHORE decrements) it and blocks while it is 0 (EFD_NONBLOCK: EAGAIN).
+ * flags: 1 = EFD_SEMAPHORE, 0x800 = EFD_NONBLOCK.  Returns the fd or -errno. */
+int wii_eventfd_create(unsigned int initval, int flags);
+
 /* Readiness of descriptor fd for `events` (mask of WII_PIPE_IN/OUT); returns the revents
  * mask, or -1 if fd is not a pipe descriptor. */
 int wii_pipe_poll(int fd, int events);
