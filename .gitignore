@@ -116,3 +116,6 @@ compile
 depcomp
 missing
 ltmain.sh
+
+# GNU coreutils git clone (top level only; the trimmed copy used for the build is dash/coreutils/)
+/coreutils/

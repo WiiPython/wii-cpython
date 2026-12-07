@@ -146,7 +146,8 @@ FROZEN_HEADERS := $(shell sed -n 's/^#include "frozen_modules\/\(.*\)"/Python\/f
 .PHONY: all clean configure libpython build-host python curl ssl wiitest	\
  		regen-importlib frozen-modules bitmap bitmap-clean wiitest-clean py \
  		gdbm gdbm-clean xz xz-clean uuid uuid-clean glibc glibc-clean \
- 		pip-sd pip-sd-clean so-modules so-modules-clean bin-modules bin-modules-clean
+ 		pip-sd pip-sd-clean so-modules so-modules-clean bin-modules bin-modules-clean \
+		coreutils-bin coreutils-bin-clean
 
 all: wiitest
 
@@ -1010,8 +1011,17 @@ BIN_OUT_DIR := $(WII_FOLDER)/python/bin
 BIN_SRCS    := $(wildcard $(MAKEFILE_DIR)wiibin/*.c)
 BIN_TARGETS := $(patsubst $(MAKEFILE_DIR)wiibin/%.c,$(BIN_OUT_DIR)/%,$(BIN_SRCS))
 
-bin-modules: $(BIN_TARGETS)
+bin-modules: $(BIN_TARGETS) coreutils-bin
 	@echo "bin-modules: $(words $(BIN_TARGETS)) programs -> $(BIN_OUT_DIR)"
+
+# GNU coreutils programs (cat, ls, sort, wc, ...): dash/coreutils/Makefile (trimmed coreutils + gnulib
+# copy, hand-driven build, wii_shim.c for what newlib lacks).  Output: $(BIN_OUT_DIR)/<name>.
+coreutils-bin:
+	$(MAKE) -C $(MAKEFILE_DIR)dash/coreutils CC="$(SO_CC)" OUT="$(BIN_OUT_DIR)" \
+	    B="$(BUILD_DIR_ABS)/coreutils" WII_INC="-I$(LIBOGC_INC)"
+
+coreutils-bin-clean:
+	@rm -rf $(BUILD_DIR_ABS)/coreutils
 
 $(BIN_OUT_DIR)/%: $(MAKEFILE_DIR)wiibin/%.c
 	@mkdir -p $(BIN_OUT_DIR)

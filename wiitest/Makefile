@@ -328,7 +328,7 @@ endif
 WII_NEED_FILES := $(wildcard $(MAKEFILE_DIR)../wii-folder/python/lib/*.so $(MAKEFILE_DIR)../wii-folder/python/bin/*)
 WII_NEED_SYMS  := $(shell python3 $(MAKEFILE_DIR)../Tools/wii/need_symbols.py \
     $(DEVKITPPC)/bin/powerpc-eabi-nm \
-    $(DEVKITPPC)/powerpc-eabi/lib/libc.a,$(DEVKITPPC)/powerpc-eabi/lib/libm.a,$(WII_NEED_OGCLIB),$(WII_NEED_PYLIB) \
+    $(DEVKITPPC)/powerpc-eabi/lib/libc.a,$(DEVKITPPC)/powerpc-eabi/lib/libm.a,$(DEVKITPPC)/powerpc-eabi/lib/libsysbase.a,$(WII_NEED_OGCLIB),$(WII_NEED_PYLIB) \
     $(WII_NEED_FILES))
 LDFLAGS += $(foreach s,$(WII_NEED_SYMS),-Wl,-u,$(s))
 

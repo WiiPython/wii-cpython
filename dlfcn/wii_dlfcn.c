@@ -391,14 +391,19 @@ static int apply_rela(wii_module *m, const Elf32_Rela *r) {
         } else {
             /* extern: im Hauptprogramm nachschlagen */
             void *addr = resolve_extern(name);
-            if (!addr) {
+            if (!addr && ELF32_ST_BIND(sym->st_info) == STB_WEAK) {
+                /* weak undefined (e.g. gnulib's optional pthread_* probes): ELF says 0 */
+                addr = NULL;
+                symval = 0;
+            } else if (!addr) {
                 if (!g_map_loaded)
                     set_error("no symbols.map loaded (pass path to Py_Init_Custom)", NULL);
                 else
                     set_error("unresolved symbol: %s", name);
                 return -1;
             }
-            symval = (uint32_t)(uintptr_t)addr;
+            if (addr)
+                symval = (uint32_t)(uintptr_t)addr;
         }
     }
 

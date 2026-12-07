@@ -356,6 +356,12 @@ static void *proc_main(void *arg) {
     if (fin && fout && ferr) {
         setvbuf(fout, NULL, _IOLBF, 0);
         setvbuf(ferr, NULL, _IONBF, 0);
+        /* funopen() streams have fileno() == -1.  Programs that use fileno(stdin) for
+         * fstat()/read() (GNU coreutils: sort, tail, ...) get 0/1/2; those descriptors are routed
+         * back to the streams by dash/coreutils/wii_shim.c. */
+        fin->_file = 0;
+        fout->_file = 1;
+        ferr->_file = 2;
         r->_stdin = fin;
         r->_stdout = fout;
         r->_stderr = ferr;
