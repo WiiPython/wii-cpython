@@ -28,6 +28,15 @@ __Included components:__
 - ssl via mbedTLS (not OpenSSL) and a Wii socket layer over libogc net.
 - pip works: install/import/uninstall pure-Python wheels from a (local) index
   into `{dev}:/python/lib` over the network (see the wiitest "pip" menu entries).
+- processes without an OS: `subprocess`, `os.system`, `os.pipe`, `os.kill`/`waitpid`, and a real `os.fork()`
+  (libogc1 only) with private address spaces; native PPC programs run from `{dev}:/python/bin/`.
+- the shell commands are native programs, not built into Python: GNU coreutils (`ls cat cp mv rm du chmod sort ...`),
+  a small `grep`, `which`, `clear`, `[`; only `cd`, `export` and `exit` belong to the shell itself.
+- `os` functions that the Wii lacks are emulated (`Modules/_wii_osext.py`); features a FAT volume cannot offer
+  (links, fifos, xattr, ...) fail with the errors Linux gives on a vfat mount.
+- zip archives of `.pyc` are served from RAM (`import ramzip`, `{dev}:/python/lib/*.zip`): one read of the card
+  instead of one per module (pip from `pip.zip` imports in about 20 s instead of minutes).
+- Licenses: see [NOTICE](./NOTICE) and [THIRD_PARTY.md](./THIRD_PARTY.md).
 
 __Python:__
 
@@ -137,6 +146,31 @@ rm -rf build-host/
 This will remove the pc-host .
 
 
+
+## Install on the SD card / USB device
+
+Everything lives under `{dev}:/python/` (`{dev}` = `sd` or `usb`, chosen at start-up, see `config.ini`):
+
+```
+{dev}:/python/lib/          import path: standard library, .so modules, pip.zip, installed packages
+{dev}:/python/bin/          native programs (coreutils, grep, which, ...)
+{dev}:/python/symbols.map   signed symbol table of the running .dol
+{dev}:/apps/<name>/boot.dol the program (Homebrew Channel layout)
+```
+
+```bash
+make so-modules        # .so modules, Python shims, native programs -> wii-folder/python/{lib,bin}
+make pip-sd            # pip + the standard library -> wii-folder/python/lib
+make -C wiitest        # builds wiitest/hello_world.dol and wiitest/symbols.map
+```
+
+Copy `wii-folder/python/` to `{dev}:/python/`, `wiitest/hello_world.dol` to `{dev}:/apps/<name>/boot.dol` and
+`wiitest/symbols.map` to `{dev}:/python/symbols.map`.  **The .dol and the symbols.map belong together**: every
+build gets a new id, and a map from another build is refused at start-up.
+
+pip as one file: compile it with a Python 3.15 of the PC (`python -m compileall -b --invalidation-mode
+unchecked-hash pip`), pack the `.pyc` and data files with `zip -0 -r pip.zip pip -i '*.pyc' '*.pem' '*.txt'`, put
+`pip.zip` into `{dev}:/python/lib/` and remove the `pip/` directory there.  (`make pip-sd` does not build the zip yet.)
 
 ## Tests/Examples:
 
