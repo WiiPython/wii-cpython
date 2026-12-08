@@ -1029,8 +1029,11 @@ bin-modules: $(BIN_TARGETS) coreutils-bin
 # GNU coreutils programs (cat, ls, sort, wc, ...): dash/coreutils/Makefile (trimmed coreutils + gnulib
 # copy, hand-driven build, wii_shim.c for what newlib lacks).  Output: $(BIN_OUT_DIR)/<name>.
 coreutils-bin:
+	@# The programs only use libc/libsysbase; from libogc they need just the BSD compatibility headers
+	@# (sys/socket.h, netdb.h, sys/sysctl.h, sys/ioctl.h ...), which libogc has and libogc2 does not.  So they
+	@# are always built against libogc's include directory, also for LIBOGC=2 (they run with either .dol).
 	$(MAKE) -C $(MAKEFILE_DIR)dash/coreutils CC="$(SO_CC)" OUT="$(BIN_OUT_DIR)" \
-	    B="$(BUILD_DIR_ABS)/coreutils" WII_INC="-I$(LIBOGC_INC)"
+	    B="$(BUILD_DIR_ABS)/coreutils" WII_INC="-I$(DEVKITPRO)/libogc/include"
 	@# "[" is test.c compiled with -DLBRACKET=1 (program name lbracket)
 	mv -f "$(BIN_OUT_DIR)/lbracket" "$(BIN_OUT_DIR)/["
 

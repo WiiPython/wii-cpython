@@ -26,6 +26,13 @@ CFLAGS  := -Os -fPIC -fno-plt -msecure-plt -ffixed-r14 -fstack-limit-register=r1
 LDFLAGS := -shared -nostdlib -Wl,-z,notext
 
 LIBSRCS := $(shell cat $(HERE)libsrcs.txt)
+# gnulib's socket helpers need <sys/socket.h>, which libogc has but libogc2 does not (it only has <network.h>).
+# No coreutils program in this build uses them, so they are left out when the header is missing.
+NETSRCS := arpa_inet.c getaddrinfo.c pselect.c select.c sockets.c sys_socket.c canon-host.c servent.c
+HASH := \#
+ifeq ($(shell echo '$(HASH)include <sys/socket.h>' | $(CC) -E -x c - $(WII_INC) >/dev/null 2>&1 && echo yes),)
+LIBSRCS := $(filter-out $(NETSRCS),$(LIBSRCS))
+endif
 LIBOBJS := $(patsubst %.c,$(B)/lib/%.o,$(LIBSRCS)) $(B)/lib/wii_shim.o
 LIBA    := $(B)/libcu.a
 EABI    := $(HERE)../../wiibin/support/eabi.c

@@ -299,13 +299,15 @@ LDFLAGS    += -L$(DEVKITPRO)/libogc2/wii/lib
 else
 LDFLAGS    += -L$(DEVKITPRO)/libogc/lib/wii
 endif
-LDFLAGS    += -L$(MAKEFILE_DIR)../libs
+# libpython, libwiidl, libbitmap, curl, mbedTLS ... of the chosen libogc variant (top Makefile: LIB_DIR = libs / libs2)
+LIBS_DIR   := $(MAKEFILE_DIR)../libs$(if $(filter 2,$(LIBOGC)),2)
+LDFLAGS    += -L$(LIBS_DIR)
 LDFLAGS    += -L$(MAKEFILE_DIR)..+
 LDFLAGS    += -L$(MAKEFILE_DIR)../gdbm/install-wii/lib
 LDFLAGS    += -L$(MAKEFILE_DIR)../xz/install-wii/lib
 LDFLAGS    += -L$(MAKEFILE_DIR)../uuid/install-wii/lib
 
-CPYTHON_BUILD := $(MAKEFILE_DIR)../libs
+CPYTHON_BUILD := $(LIBS_DIR)
 
 
 #LIBS       := -lpython3.15 -lfat -lwiiuse -lbte -lbitmap -logc -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ltfpsacrypto
