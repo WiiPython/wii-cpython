@@ -57,6 +57,11 @@ else
   LIBOGC_INC ?= $(DEVKITPRO)/libogc/include
   LIBOGC_LIB ?= $(DEVKITPRO)/libogc/lib/wii
 endif
+# libogc2's headers take the Wii clock constants (TB_BUS_CLOCK, used by gettime()/ticks_to_millisecs()) from
+# HW_RVL, which devkitPPC's -mrvl would define; we do not compile with -mrvl.
+ifeq ($(LIBOGC),2)
+  WII_DEFINES += -DHW_RVL
+endif
 export LIBOGC
 export LIBOGC_INC
 export LIBOGC_LIB
@@ -757,6 +762,7 @@ SO_CC       := $(CC)
 # resolved address) -> crash at _ctypes/libffi init.  Secure-PLT JMP_SLOT
 # relocations point to plain data GOT slots the loader fills correctly.
 SO_CFLAGS   := -Os -fPIC -fno-plt -msecure-plt -Wall -DWII_BUILD -D__WII__ -D__wii__ \
+               $(if $(filter 2,$(LIBOGC)),-DHW_RVL) \
                -MMD -MP \
                -I$(BUILD_DIR_ABS) \
                -I$(MAKEFILE_DIR)Include \

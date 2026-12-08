@@ -24,6 +24,12 @@ CPPFLAGS   += -Os -g -D__wii__ -DGEKKO
 CFLAGS     += $(INCLUDE)
 CPPFLAGS   += $(INCLUDE)
 
+# libogc2's headers take the Wii clock constants from HW_RVL (devkitPPC's -mrvl would define it)
+ifeq ($(LIBOGC),2)
+CFLAGS     += -DHW_RVL
+CPPFLAGS   += -DHW_RVL
+endif
+
 # Emulated processes with a real os.fork() (dlfcn/wii_fork.c): libpython's data, heap and
 # the stack of the program live in a private address space and are copied
 # copy-on-write by fork().  Needs libogc with tuxedo (LIBOGC=1) and a libpython built
