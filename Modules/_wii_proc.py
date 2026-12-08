@@ -1811,11 +1811,14 @@ class Popen:
             raise ValueError("stdin was not a PIPE")
         res = {}
 
+        errs = []
+
         def rd(k, f):
             try:
                 res[k] = f.read()
-            except Exception:
+            except Exception as ex:      # was: silently None (callers then died in .decode()); report it
                 res[k] = None
+                errs.append(ex)
         ths = []
         for k, f in (("o", self.stdout), ("e", self.stderr)):
             if f is not None:
@@ -1831,6 +1834,8 @@ class Popen:
                     f.close()
                 except Exception:
                     pass
+        if errs:
+            raise errs[0]
         return res.get("o"), res.get("e")
 
     def send_signal(self, sig):
